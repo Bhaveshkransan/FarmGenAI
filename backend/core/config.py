@@ -6,12 +6,21 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
-    # ── LLM (Ollama Primary / Gemini Fallback) ──────────────────────
+    # ── Runtime Environment ──────────────────────────────────────────
+    ENVIRONMENT: str = "development"
+    ALLOW_DEMO_AUTH: bool = False
+    ALLOW_MOCK_AUTH: bool = False
+
+    # ── LLM (Explicit Provider Selection & Fallback Control) ─────────
     ENABLE_LLM: bool = True
+    LLM_PROVIDER: str = "ollama"
+    LLM_STRICT_PROVIDER: bool = False
     OLLAMA_URL: str = "http://localhost:11434"
-    OLLAMA_MODEL: str = "qwen2:0.5b"
+    OLLAMA_MODEL: str = "qwen2.5:1.5b"
+    OLLAMA_TIMEOUT_SECONDS: float = 30.0
     GEMINI_API_KEY: str = ""
-    DEFAULT_LLM_MODEL: str = "qwen2:0.5b"
+    GROQ_API_KEY: str = ""
+    DEFAULT_LLM_MODEL: str = "qwen2.5:1.5b"
 
     # ── Server ───────────────────────────────────────────────────────
     API_HOST: str = "0.0.0.0"
@@ -36,6 +45,7 @@ class Settings(BaseSettings):
     MINIO_ENDPOINT: str = "localhost:9000"
     MINIO_ACCESS_KEY: str = "minioadmin"
     MINIO_SECRET_KEY: str = "minioadmin"
+    DATA_GOV_API_KEY: str = ""
     DATA_GOV_IN_API_KEY: str = ""
 
     # ── Embeddings & Simulation ──────────────────────────────────────
@@ -47,10 +57,17 @@ class Settings(BaseSettings):
 settings = Settings()
 
 # Export for backward compatibility
+ENVIRONMENT = settings.ENVIRONMENT
+ALLOW_DEMO_AUTH = settings.ALLOW_DEMO_AUTH
+ALLOW_MOCK_AUTH = settings.ALLOW_MOCK_AUTH
 ENABLE_LLM = settings.ENABLE_LLM
+LLM_PROVIDER = settings.LLM_PROVIDER
+LLM_STRICT_PROVIDER = settings.LLM_STRICT_PROVIDER
 OLLAMA_URL = settings.OLLAMA_URL
 OLLAMA_MODEL = settings.OLLAMA_MODEL
+OLLAMA_TIMEOUT_SECONDS = settings.OLLAMA_TIMEOUT_SECONDS
 GEMINI_API_KEY = settings.GEMINI_API_KEY
+GROQ_API_KEY = settings.GROQ_API_KEY
 DEFAULT_LLM_MODEL = settings.DEFAULT_LLM_MODEL
 API_HOST = settings.API_HOST
 API_PORT = settings.API_PORT
@@ -71,5 +88,6 @@ MINIO_SECRET_KEY = settings.MINIO_SECRET_KEY
 DB_PATH = settings.DB_PATH
 DEFAULT_MAX_ROUNDS = settings.DEFAULT_MAX_ROUNDS
 EMBEDDING_MODEL = settings.EMBEDDING_MODEL
+DATA_GOV_API_KEY = settings.DATA_GOV_API_KEY
 DATA_GOV_IN_API_KEY = settings.DATA_GOV_IN_API_KEY
 

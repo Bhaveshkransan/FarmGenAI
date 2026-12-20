@@ -2,9 +2,11 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.db.session import AsyncSessionLocal
 from backend.repositories.user_repository import UserRepository
-from backend.services.security import verify_password, create_access_token
+from backend.services.security import verify_password, create_access_token, get_current_user
+from backend.core.security import DEMO_ACCOUNT_EMAILS, is_demo_auth_enabled
 from backend.schemas.auth_model import SignupRequest, LoginRequest
 from pydantic import BaseModel
+import os
 
 router = APIRouter()
 
@@ -44,8 +46,23 @@ async def register(request: SignupRequest, db: AsyncSession = Depends(get_db)):
         }
     }
 
+@router.get("/config")
+async def auth_config():
+    return {
+        "demo_auth_enabled": is_demo_auth_enabled(),
+        "environment": os.getenv("ENVIRONMENT", "development"),
+    }
+
+
 @router.post("/login", response_model=TokenResponse)
 async def login(request: LoginRequest, db: AsyncSession = Depends(get_db)):
+    email_norm = (request.email or "").strip().lower()
+    if email_norm in DEMO_ACCOUNT_EMAILS and not is_demo_auth_enabled():
+        raise HTTPException(
+            status_code=403,
+            detail="Demo sign-in accounts are disabled in production. Use a registered account or set ALLOW_DEMO_AUTH=true for non-production testing.",
+        )
+
     repo = UserRepository(db)
     user = await repo.get_by_email(request.email)
     
@@ -74,9 +91,12 @@ async def login(request: LoginRequest, db: AsyncSession = Depends(get_db)):
     }
 
 @router.post("/refresh")
-async def refresh_token(db: AsyncSession = Depends(get_db)):
-    # Return fresh token
-    token = await create_access_token({"sub": "user_refreshed", "role": "buyer"})
+async def refresh_token(current_user: dict = Depends(get_current_user)):
+    user_id = current_user.get("user_id") or current_user.get("sub")
+    role = current_user.get("role")
+    if not user_id or not role:
+        raise HTTPException(status_code=401, detail="Invalid token payload for refresh")
+    token = await create_access_token({"sub": user_id, "role": role})
     return {"access_token": token, "token_type": "bearer"}
 
 @router.post("/logout")
@@ -84,8 +104,23 @@ async def logout():
     return {"status": "success", "message": "Logged out successfully"}
 
 @router.get("/me")
-async def get_me(db: AsyncSession = Depends(get_db)):
-    # This is a stub for /me. Ideally it uses dependency injection to extract token user
-    return {"message": "Use token validation"}
+async def get_me(current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    user_id = current_user.get("user_id") or current_user.get("sub")
+    repo = UserRepository(db)
+    user = await repo.get_by_id(user_id) if hasattr(repo, "get_by_id") else None
+    if user:
+        return {
+            "id": user.id,
+            "user_id": user.id,
+            "email": user.email,
+            "role": user.role,
+            "full_name": user.full_name,
+        }
+    return {
+        "id": user_id,
+        "user_id": user_id,
+        "role": current_user.get("role"),
+        "email": current_user.get("email"),
+    }
 
 

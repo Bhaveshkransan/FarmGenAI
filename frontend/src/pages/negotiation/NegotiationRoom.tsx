@@ -213,9 +213,9 @@ export default function NegotiationRoom() {
     enabled: Boolean(activeId && activeId !== 'latest'),
     refetchInterval: activePhase === 'FARMER' ? 4000 : false
   });
-  const cropName = negState?.crop || negState?.crop_name || 'Soybean';
-  const cropQty = Number(negState?.quantity || negState?.quantity_kg || 2500);
-  const targetPrice = Number(negState?.expected_price || negState?.target_price || 51);
+  const cropName = negState?.crop || negState?.crop_name || location.state?.crop || 'Soybean';
+  const cropQty = Number(negState?.quantity ?? negState?.quantity_kg ?? location.state?.quantity ?? 0);
+  const targetPrice = Number(negState?.expected_price ?? negState?.target_price ?? location.state?.target_price ?? 0);
   const farmerName = negState?.farmer_name || negState?.farmer || 'Maharashtra Producer';
   const buyerName = negState?.buyer_name || negState?.buyer || (user?.role !== 'farmer' ? user?.name : null) || 'Commercial Buyer Enterprise';
   // Dynamic APMC district origin fallback (Requirement 7: dynamic origin based on actual district)
@@ -243,9 +243,19 @@ export default function NegotiationRoom() {
     if (c.includes('cane') || c.includes('sugar')) return 3.40;
     return 45.0;
   }, [cropName]);
+  const explicitMaxPrice = Number(
+    negState?.max_price ??
+    negState?.reservation_price ??
+    location.state?.max_price ??
+    location.state?.reservation_price ??
+    0
+  );
   const maxAllowedCeiling = useMemo(() => {
+    if (explicitMaxPrice > 0) {
+      return Math.round(explicitMaxPrice * 100) / 100;
+    }
     return Math.round(Math.max(Number(targetPrice) * 1.35, statutoryBench * 1.40) * 10) / 10;
-  }, [targetPrice, statutoryBench]);
+  }, [explicitMaxPrice, targetPrice, statutoryBench]);
   const minAllowedFloor = useMemo(() => {
     return Math.round(statutoryBench * 0.35 * 100) / 100;
   }, [statutoryBench]);
@@ -283,9 +293,18 @@ export default function NegotiationRoom() {
       hasFarmer = false;
     }
 
-    const hasTransport = Boolean(raw.transport ?? (location.state?.needTransport || wf === 'FULL_SUPPLY_CHAIN' || wf === 'TRANSPORT_ONLY'));
-    const hasWarehouse = Boolean(raw.warehouse ?? (negState?.req_warehouse || location.state?.needWarehouse || (negState as any)?.needs_storage));
-    const hasProcessor = Boolean(raw.processor ?? (negState?.req_processor || location.state?.needProcessor || (negState as any)?.needs_processing));
+    const hasTransport =
+      raw.transport === false
+        ? false
+        : Boolean(raw.transport === true || location.state?.needTransport === true || wf === 'TRANSPORT_ONLY');
+    const hasWarehouse =
+      raw.warehouse === false
+        ? false
+        : Boolean(raw.warehouse === true || negState?.req_warehouse || location.state?.needWarehouse || (negState as any)?.needs_storage || wf === 'WAREHOUSE_ONLY');
+    const hasProcessor =
+      raw.processor === false
+        ? false
+        : Boolean(raw.processor === true || negState?.req_processor || location.state?.needProcessor || (negState as any)?.needs_processing || wf === 'PROCESSOR_ONLY');
     const isTransportOnly = !hasFarmer && hasTransport && !hasWarehouse && !hasProcessor;
 
     return { hasFarmer, hasTransport, hasWarehouse, hasProcessor, isTransportOnly };
@@ -333,18 +352,25 @@ export default function NegotiationRoom() {
         if (negState.warehouse_plan && !next['WAREHOUSE']) {
           try {
             const wp = typeof negState.warehouse_plan === 'string' ? JSON.parse(negState.warehouse_plan) : negState.warehouse_plan;
+            const whDays = Number(wp.recommended_days || wp.holding_days || 1);
+            const whTotal = Number(
+              wp.agreed_cost ??
+              (wp.total_daily_cost ? Number(wp.total_daily_cost) * whDays : undefined) ??
+              wp.total_cost ??
+              0
+            );
             next['WAREHOUSE'] = {
               phase: 'WAREHOUSE',
               title: 'Cold Storage Buffer',
               status: 'DEAL',
-              agreedPrice: Number(wp.agreed_cost || wp.total_daily_cost * (wp.recommended_days || 3) || wp.total_cost || 4000),
+              agreedPrice: Math.round(whTotal * 100) / 100,
               counterParty: wp.warehouse || wp.warehouse_name || 'APMC Buffer Warehouse',
-              location: wp.location || 'Pune Hub',
-              lotSize: cropQty,
-              details: wp,
+              location: wp.location || 'Maharashtra',
+              lotSize: Number(wp.quantity || cropQty),
+              details: { ...wp, recommended_days: whDays },
               messages: [],
               timestamp: 'Persisted in DB',
-              explanation: `Statutory buffer storage reserved at Rs.${wp.cost_per_kg_per_day || 1.6}/kg/day.`
+              explanation: `Buffer storage allocated at Rs.${wp.cost_per_kg_per_day || 0}/kg/day for ${whDays} day(s).`
             };
           } catch (e) {}
         }
@@ -2827,7 +2853,7 @@ export default function NegotiationRoom() {
                         <div>
                           <p className="font-bold text-slate-800">Buffer Cold Storage (APMC Statutory Tariff)</p>
                           <p className="text-[11px] text-slate-500">
-                            {completedPhases['WAREHOUSE'].counterParty} &bull; {completedPhases['WAREHOUSE'].location} &bull; 3 Days @ Rs.{completedPhases['WAREHOUSE'].details?.cost_per_kg_per_day || 1.6}/kg/day
+                            {completedPhases['WAREHOUSE'].counterParty} &bull; {completedPhases['WAREHOUSE'].location} &bull; {completedPhases['WAREHOUSE'].details?.recommended_days || 1} Day(s) @ Rs.{completedPhases['WAREHOUSE'].details?.cost_per_kg_per_day || 0}/kg/day
                           </p>
                         </div>
                       </div>
@@ -2898,9 +2924,9 @@ export default function NegotiationRoom() {
                           <td className="p-2">
                             {c.is_best ? (
                               <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-100 text-emerald-800 font-bold">
-                                {isBuyer 
-                                  ? 'Selected #1: Lowest landed cost within budget, Grade A certified.' 
-                                  : 'Selected #1: Highest net realization above farmer floor price, Grade A verified.'}
+                                {c.selection_reason || (isBuyer
+                                  ? `Selected #1 (Match ${c.match}%, Landed Rs.${Number(c.landed_cost_per_kg).toFixed(2)}/kg within authorized constraints).`
+                                  : `Selected #1 (Match ${c.match}%, Net realization Rs.${Number(c.landed_cost_per_kg).toFixed(2)}/kg above floor).`)}
                               </span>
                             ) : (
                               <span className="text-[10px] text-slate-500">

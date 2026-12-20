@@ -247,6 +247,39 @@ async def health_check():
     }
 
 
+@app.get("/api/v1/system/providers", tags=["System"])
+async def system_providers_status():
+    """Secret-free runtime report of configured providers, data sources, and auth mode."""
+    from llm.llm_client import client as llm_client
+    from backend.core.security import is_demo_auth_enabled
+    from backend.db.session import db_url
+    from config.settings import settings
+
+    has_data_gov = bool(os.getenv("DATA_GOV_API_KEY") or os.getenv("DATA_GOV_IN_API_KEY"))
+    return {
+        "environment": os.getenv("ENVIRONMENT", getattr(settings, "ENVIRONMENT", "development")),
+        "demo_auth_enabled": is_demo_auth_enabled(),
+        "database": {
+            "scheme": db_url.split("://")[0] if "://" in db_url else "unknown",
+            "mode": "postgres" if "postgres" in db_url.lower() else "sqlite_fallback",
+        },
+        "redis": {
+            "configured": bool(os.getenv("REDIS_URL", getattr(settings, "REDIS_URL", ""))),
+            "connected": bool(redis_manager.client),
+        },
+        "llm": llm_client.get_runtime_status(),
+        "external_data_sources": {
+            "data_gov_in_agmarknet": {
+                "api_key_configured": has_data_gov,
+                "fallback": "local buyer_current_mandi_prices.json + XGBoost models",
+            },
+            "farmer_in": {"api_key_required": False, "url": "https://farmer.in/api/open/prices.json"},
+            "open_meteo": {"api_key_required": False, "url": getattr(settings, "OPEN_METEO_BASE_URL", "")},
+            "osrm": {"api_key_required": False, "url": getattr(settings, "OSRM_BASE_URL", ""), "fallback": "haversine"},
+        },
+    }
+
+
 # ── Audit File Direct Download ──────────────────────
 from fastapi.responses import FileResponse
 

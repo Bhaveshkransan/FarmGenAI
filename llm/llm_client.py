@@ -27,22 +27,67 @@ logger = logging.getLogger("LLMClient")
 
 OLLAMA_URL: str = os.getenv("OLLAMA_URL", os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"))
 OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "qwen2.5:1.5b")
+OLLAMA_TIMEOUT_SECONDS: float = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "30"))
 GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
 LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "ollama").lower()
+LLM_STRICT_PROVIDER: bool = os.getenv("LLM_STRICT_PROVIDER", "false").lower() in {"1", "true", "yes"}
 ENABLE_LLM: bool = os.getenv("ENABLE_LLM", "true").lower() in {"1", "true", "yes"}
+
+SUPPORTED_PROVIDERS = ("ollama", "gemini", "groq")
 
 
 class LLMClient:
-    """Unified LLM client supporting Cloud Gemini, Groq, and Ollama (Local)."""
+    """Unified LLM client supporting explicit provider selection and transparent fallback reporting."""
 
     def __init__(self):
-        self.enabled = ENABLE_LLM
-        self.provider = LLM_PROVIDER
-        self.ollama_url = OLLAMA_URL
-        self.ollama_model = OLLAMA_MODEL
+        self.enabled = os.getenv("ENABLE_LLM", str(ENABLE_LLM)).lower() in {"1", "true", "yes"}
+        self.provider = os.getenv("LLM_PROVIDER", LLM_PROVIDER).strip().lower()
+        self.strict_provider = os.getenv("LLM_STRICT_PROVIDER", str(LLM_STRICT_PROVIDER)).lower() in {"1", "true", "yes"}
+        self.ollama_url = os.getenv("OLLAMA_URL", os.getenv("OLLAMA_BASE_URL", OLLAMA_URL))
+        self.ollama_model = os.getenv("OLLAMA_MODEL", OLLAMA_MODEL)
+        self.ollama_timeout = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", str(OLLAMA_TIMEOUT_SECONDS)))
         self.gemini_key = os.getenv("GEMINI_API_KEY", GEMINI_API_KEY)
         self.groq_key = os.getenv("GROQ_API_KEY", GROQ_API_KEY)
+        self.last_call_meta: dict = {
+            "configured_provider": self.provider,
+            "strict_provider": self.strict_provider,
+            "used_provider": None,
+            "model": None,
+            "fallback_used": False,
+            "attempts": [],
+            "error": None,
+        }
+
+    def get_provider_order(self) -> list[str]:
+        """Resolve explicit provider order from LLM_PROVIDER and LLM_STRICT_PROVIDER."""
+        prov = (self.provider or "ollama").strip().lower()
+        if prov in ("none", "disabled", "deterministic"):
+            return []
+        if prov not in SUPPORTED_PROVIDERS:
+            logger.warning(f"Unknown LLM_PROVIDER='{prov}'. Defaulting to 'ollama'.")
+            prov = "ollama"
+        if self.strict_provider:
+            return [prov]
+        return [prov] + [p for p in SUPPORTED_PROVIDERS if p != prov]
+
+    def get_runtime_status(self) -> dict:
+        """Expose safe, secret-free runtime provider configuration and last call metadata."""
+        return {
+            "enabled": self.enabled,
+            "configured_provider": self.provider,
+            "strict_provider": self.strict_provider,
+            "provider_order": self.get_provider_order(),
+            "ollama_url": self.ollama_url,
+            "ollama_model": self.ollama_model,
+            "ollama_timeout_seconds": self.ollama_timeout,
+            "credentials_configured": {
+                "gemini": bool(self.gemini_key or os.getenv("GEMINI_API_KEY", "")),
+                "groq": bool(self.groq_key or os.getenv("GROQ_API_KEY", "")),
+                "ollama": bool(self.ollama_url),
+            },
+            "last_call": self.last_call_meta,
+        }
 
     def _generate_gemini(self, prompt: str) -> str | None:
         key = self.gemini_key if self.gemini_key is not None else os.getenv("GEMINI_API_KEY", "")
@@ -110,10 +155,11 @@ class LLMClient:
         return None
 
     def _generate_ollama(self, prompt: str, model: str = None, temperature: float = 0.7, max_tokens: int = 120) -> str | None:
+        target_model = model or self.ollama_model
         try:
             url = f"{self.ollama_url}/api/generate"
             payload = {
-                "model": model or self.ollama_model,
+                "model": target_model,
                 "prompt": prompt,
                 "stream": False,
                 "options": {
@@ -121,46 +167,86 @@ class LLMClient:
                     "num_predict": min(max_tokens, 120),
                 }
             }
-            response = requests.post(url, json=payload, timeout=12)
+            response = requests.post(url, json=payload, timeout=self.ollama_timeout)
             if response.status_code == 200:
                 text = response.json().get("response", "")
                 if text and len(text.strip()) > 0:
                     return text.strip()
-        except Exception:
-            pass
+                logger.warning(f"Ollama returned empty response for model '{target_model}'.")
+            else:
+                logger.warning(f"Ollama returned HTTP {response.status_code} for model '{target_model}'.")
+        except Exception as e:
+            logger.warning(f"Ollama generation failed ({self.ollama_url}, model={target_model}, timeout={self.ollama_timeout}s): {e}")
         return None
 
-    def generate(self, prompt: str, model: str = None, temperature: float = 0.7, max_tokens: int = 120) -> str | None:
+    def generate_with_meta(self, prompt: str, model: str = None, temperature: float = 0.7, max_tokens: int = 120) -> dict:
         """
-        Generate text completion with multi-provider routing (configured provider -> fallback chain).
+        Generate text completion with explicit provider routing and structured fallback metadata.
         """
-        if not self.enabled:
-            return None
+        order = self.get_provider_order()
+        attempts: list[dict] = []
+        meta = {
+            "text": None,
+            "configured_provider": self.provider,
+            "strict_provider": self.strict_provider,
+            "used_provider": None,
+            "model": None,
+            "fallback_used": False,
+            "attempts": attempts,
+            "error": None,
+        }
 
-        # Build order based on LLM_PROVIDER
-        prov = (self.provider or "").lower()
-        if prov == "gemini":
-            order = ["gemini", "groq", "ollama"]
-        elif prov == "groq":
-            order = ["groq", "gemini", "ollama"]
-        else:
-            order = ["gemini", "groq", "ollama"]  # Default cloud priority for hosted runs
+        if not self.enabled or not order:
+            meta["error"] = "LLM disabled by configuration"
+            self.last_call_meta = {k: v for k, v in meta.items() if k != "text"}
+            return meta
 
+        primary = order[0]
         for p in order:
             if p == "gemini":
+                if not (self.gemini_key or os.getenv("GEMINI_API_KEY", "")):
+                    attempts.append({"provider": "gemini", "status": "skipped", "reason": "GEMINI_API_KEY not set"})
+                    continue
                 res = self._generate_gemini(prompt)
                 if res:
-                    return res
+                    meta.update({"text": res, "used_provider": "gemini", "model": "gemini-rest", "fallback_used": p != primary})
+                    attempts.append({"provider": "gemini", "status": "ok"})
+                    break
+                attempts.append({"provider": "gemini", "status": "failed", "reason": "request failed or empty"})
             elif p == "groq":
+                if not (self.groq_key or os.getenv("GROQ_API_KEY", "")):
+                    attempts.append({"provider": "groq", "status": "skipped", "reason": "GROQ_API_KEY not set"})
+                    continue
                 res = self._generate_groq(prompt, temperature=temperature, max_tokens=max_tokens)
                 if res:
-                    return res
+                    meta.update({"text": res, "used_provider": "groq", "model": os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b"), "fallback_used": p != primary})
+                    attempts.append({"provider": "groq", "status": "ok"})
+                    break
+                attempts.append({"provider": "groq", "status": "failed", "reason": "request failed or empty"})
             elif p == "ollama":
                 res = self._generate_ollama(prompt, model, temperature, max_tokens)
                 if res:
-                    return res
+                    meta.update({"text": res, "used_provider": "ollama", "model": model or self.ollama_model, "fallback_used": p != primary})
+                    attempts.append({"provider": "ollama", "status": "ok"})
+                    break
+                attempts.append({"provider": "ollama", "status": "failed", "reason": "request failed, timed out, or empty"})
 
-        return None
+        if meta["fallback_used"]:
+            logger.warning(
+                f"LLM fallback used: configured='{primary}', used='{meta['used_provider']}', attempts={attempts}"
+            )
+        if meta["text"] is None:
+            meta["error"] = f"No configured LLM provider succeeded (attempts={attempts})"
+            logger.warning(meta["error"])
+
+        self.last_call_meta = {k: v for k, v in meta.items() if k != "text"}
+        return meta
+
+    def generate(self, prompt: str, model: str = None, temperature: float = 0.7, max_tokens: int = 120) -> str | None:
+        """
+        Generate text completion with explicit provider routing and transparent fallback logging.
+        """
+        return self.generate_with_meta(prompt, model=model, temperature=temperature, max_tokens=max_tokens).get("text")
 
     # Backward compatibility aliases
     def generate_response(self, prompt: str, **kwargs) -> str | None:

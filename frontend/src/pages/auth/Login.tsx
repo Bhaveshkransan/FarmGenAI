@@ -8,9 +8,29 @@ export default function Login() {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [demoAuthEnabled, setDemoAuthEnabled] = useState<boolean>(
+    import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEMO_AUTH === 'true'
+  );
   const { login } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/v1/auth/config')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && typeof data?.demo_auth_enabled === 'boolean') {
+          setDemoAuthEnabled(data.demo_auth_enabled);
+        }
+      })
+      .catch(() => {
+        // Keep build-time default if backend config probe fails
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   type DemoRole = 'buyer' | 'farmer' | 'transport' | 'warehouse' | 'processor' | 'admin';
 
@@ -66,12 +86,13 @@ export default function Login() {
 
   // 1-Click direct URL access: /login?demo=farmer, buyer, transport, warehouse, processor, admin
   useEffect(() => {
+    if (!demoAuthEnabled) return;
     const demo = searchParams.get('demo') as DemoRole | null;
     const validRoles: DemoRole[] = ['buyer', 'farmer', 'transport', 'warehouse', 'processor', 'admin'];
     if (demo && validRoles.includes(demo)) {
       handleDemoSignIn(demo);
     }
-  }, [searchParams]);
+  }, [searchParams, demoAuthEnabled]);
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col justify-center py-10 sm:px-6 lg:px-8">
@@ -98,7 +119,9 @@ export default function Login() {
             </span>
           </div>
 
-          {/* ── 1-Click Demo Accounts ────────────────────────── */}
+          {/* ── 1-Click Demo Accounts (isolated from production) ── */}
+          {demoAuthEnabled && (
+          <>
           <div className="mb-6 bg-gradient-to-br from-slate-50 to-emerald-50/30 p-4 rounded-xl border border-emerald-100/80">
             <div className="flex items-center gap-2 mb-2.5">
               <Zap size={15} className="text-amber-500" />
@@ -204,6 +227,8 @@ export default function Login() {
               </span>
             </div>
           </div>
+          </>
+          )}
 
           <form className="space-y-4" onSubmit={handleSubmit}>
             {error && (

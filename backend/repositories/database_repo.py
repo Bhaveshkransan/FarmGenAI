@@ -254,38 +254,41 @@ class Database:
 
     @classmethod
     async def deduct_produce_inventory_async(cls, produce_id: str, sold_quantity: float) -> dict | None:
+        import math
         if not produce_id:
             return None
-        try:
-            async with AsyncSessionLocal() as session:
-                res = await session.execute(
-                    select(DBProduce).where(DBProduce.id == produce_id).with_for_update()
+        qty = float(sold_quantity)
+        if not math.isfinite(qty) or qty <= 0:
+            raise ValueError("sold_quantity must be a finite number greater than 0")
+        async with AsyncSessionLocal() as session:
+            res = await session.execute(
+                select(DBProduce).where(DBProduce.id == produce_id).with_for_update()
+            )
+            db_produce = res.scalar_one_or_none()
+            if not db_produce:
+                return None
+            current_status = (db_produce.status or "ACTIVE").upper()
+            if current_status not in ("ACTIVE", "PARTIAL"):
+                raise ValueError(f"Listing '{produce_id}' is not available for sale (status={current_status}).")
+            current_qty = float(db_produce.quantity or 0)
+            if qty > current_qty:
+                raise ValueError(
+                    f"Insufficient inventory for listing '{produce_id}': requested {qty} kg, available {current_qty} kg."
                 )
-                db_produce = res.scalar_one_or_none()
-                if db_produce:
-                    current_qty = float(db_produce.quantity or 0)
-                    remaining = max(0.0, round(current_qty - sold_quantity, 2))
-                    db_produce.quantity = remaining
-                    if remaining <= 0 or current_qty <= 0:
-                        db_produce.status = "SOLD"
-                    else:
-                        db_produce.status = "ACTIVE"
-                    await session.commit()
-                    res = {
-                        "id": db_produce.id,
-                        "crop": db_produce.crop,
-                        "quantity": db_produce.quantity,
-                        "status": db_produce.status
-                    }
-                    if produce_id in Database.produce:
-                        Database.produce[produce_id]["quantity"] = remaining
-                        Database.produce[produce_id]["status"] = db_produce.status
-                    return res
-        except ValueError:
-            raise
-        except Exception:
-            pass
-        return None
+            remaining = round(current_qty - qty, 2)
+            db_produce.quantity = remaining
+            db_produce.status = "SOLD" if remaining <= 0 else "ACTIVE"
+            await session.commit()
+            result = {
+                "id": db_produce.id,
+                "crop": db_produce.crop,
+                "quantity": db_produce.quantity,
+                "status": db_produce.status
+            }
+            if produce_id in Database.produce:
+                Database.produce[produce_id]["quantity"] = remaining
+                Database.produce[produce_id]["status"] = db_produce.status
+            return result
     @classmethod
     async def create_booking_async(cls, booking: dict):
         from backend.db.models.transport_agent_models import DBVehicle

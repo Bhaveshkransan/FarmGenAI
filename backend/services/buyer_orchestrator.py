@@ -1179,18 +1179,23 @@ class BuyerOrchestrationService:
         # Dynamic Multi-Agent Orchestration without Hardcoded Priority
         selected_services = requirement.get("selected_services") or {}
         has_sel_srv = isinstance(selected_services, dict) and bool(selected_services)
+        farmer_selected = bool(selected_services.get("farmer_matching", True)) if has_sel_srv else (workflow_mode not in ("TRANSPORT_ONLY", "WAREHOUSE_ONLY", "PROCESSOR_ONLY"))
 
         if has_sel_srv:
-            permitted_agents = ["BUYER"]
+            permitted_agents = []
+            if farmer_selected:
+                permitted_agents.append("BUYER")
             if selected_services.get("transport"):
                 permitted_agents.append("TRANSPORT")
             if selected_services.get("warehouse") or selected_services.get("storage"):
                 permitted_agents.append("WAREHOUSE")
             if selected_services.get("processor") or selected_services.get("processing"):
                 permitted_agents.append("PROCESSOR")
+            if not permitted_agents:
+                permitted_agents = ["BUYER"]
             if len(permitted_agents) > 1 and workflow_mode == "SINGLE_AGENT":
                 workflow_mode = "MULTI_AGENT"
-            required_agents = ["BUYER"]
+            required_agents = ["BUYER"] if "BUYER" in permitted_agents else list(permitted_agents)
         elif workflow_mode == "SINGLE_AGENT":
             permitted_agents = ["BUYER"]
             required_agents = ["BUYER"]
@@ -1199,20 +1204,38 @@ class BuyerOrchestrationService:
                 a.upper()
                 for a in (requirement.get("permitted_agents") or ["BUYER", "TRANSPORT", "WAREHOUSE", "PROCESSOR"])
             ]
-            required_agents = ["BUYER"]
+            required_agents = ["BUYER"] if "BUYER" in permitted_agents else []
 
         transport_assignment = None
         warehouse_assignment = None
         processor_assignment = None
+        dependencies: Dict[str, Any] = {}
+        agent_statuses: Dict[str, str] = {
+            "FARMER": ("DEAL" if winner else ("NO_ELIGIBLE_FARMERS" if farmer_selected else "NOT_SELECTED")),
+            "TRANSPORT": "PENDING" if "TRANSPORT" in permitted_agents else "NOT_SELECTED",
+            "WAREHOUSE": "PENDING" if "WAREHOUSE" in permitted_agents else "NOT_SELECTED",
+            "PROCESSOR": "PENDING" if "PROCESSOR" in permitted_agents else "NOT_SELECTED",
+        }
 
-        # 1. Transport Evaluation
+        # Authoritative gate: if Farmer sourcing was required and no valid deal was reached,
+        # NEVER allocate phantom warehouse storage or transport for 0 kg of produce.
+        downstream_allowed = (not farmer_selected) or (winner is not None)
+        if not downstream_allowed:
+            for ag in ("TRANSPORT", "WAREHOUSE", "PROCESSOR"):
+                if ag in permitted_agents:
+                    agent_statuses[ag] = "BLOCKED_NO_FARMER_DEAL"
+
+        # 1. Transport Evaluation — strictly requires TRANSPORT to be permitted/selected
         needs_transport = (
-            (selected_services.get("transport", False) if has_sel_srv else False) or
-            requirement.get("need_transport", False) or
-            workflow_mode in ("TRANSPORT_ONLY", "FULL_SUPPLY_CHAIN", "MULTI_AGENT") or
-            requirement.get("delivery_option") in ("buyer_pickup", "need_transport")
+            bool(selected_services.get("transport", False))
+            if has_sel_srv
+            else (
+                bool(requirement.get("need_transport", False))
+                or workflow_mode in ("TRANSPORT_ONLY", "FULL_SUPPLY_CHAIN")
+                or requirement.get("delivery_option") in ("buyer_pickup", "need_transport")
+            )
         )
-        if needs_transport and ("TRANSPORT" in permitted_agents or workflow_mode in ("TRANSPORT_ONLY", "MULTI_AGENT") or (has_sel_srv and selected_services.get("transport"))):
+        if needs_transport and "TRANSPORT" in permitted_agents and downstream_allowed:
             if "TRANSPORT" not in required_agents:
                 required_agents.append("TRANSPORT")
 
@@ -1297,25 +1320,49 @@ class BuyerOrchestrationService:
                     logger.warning(f"Downstream transport assignment: {e}")
                     transport_assignment = {"status": "FAILED", "error": str(e)}
 
-        # 2. Warehouse Evaluation
+        # 1b. Explicit dependency reporting when Warehouse is selected without Transport
+        if ("WAREHOUSE" in permitted_agents) and ("TRANSPORT" not in permitted_agents):
+            self_transport = requirement.get("self_arranged_transport")
+            if self_transport:
+                dependencies["transport"] = {
+                    "required": True,
+                    "selected": False,
+                    "status": "USER_ARRANGED",
+                    "details": self_transport,
+                }
+            else:
+                dependencies["transport"] = {
+                    "required": True,
+                    "selected": False,
+                    "status": "MISSING_DEPENDENCY",
+                    "message": "Transport Agent is deselected; user must provide self-arranged transport details to move goods to the warehouse.",
+                }
+
+        # 2. Warehouse Evaluation — strictly requires WAREHOUSE permitted AND upstream gate passed
         needs_storage = (
-            (selected_services.get("warehouse", False) if has_sel_srv else False) or
-            requirement.get("need_storage", False) or
-            int(requirement.get("holding_days", 0)) > 0
+            bool(selected_services.get("warehouse", False) or selected_services.get("storage", False))
+            if has_sel_srv
+            else (bool(requirement.get("need_storage", False)) or int(requirement.get("holding_days", 0) or 0) > 0)
         )
-        if needs_storage and ("WAREHOUSE" in permitted_agents or has_sel_srv):
+        if needs_storage and "WAREHOUSE" in permitted_agents and downstream_allowed:
             if "WAREHOUSE" not in required_agents:
                 required_agents.append("WAREHOUSE")
             try:
                 storage_qty = float(winner["executable_quantity"]) if winner else req_qty
                 storage_loc = (winner.get("location") if winner else None) or requirement.get("location", "Maharashtra")
+                storage_days = int(requirement.get("holding_days") or 3)
                 storage_req = {
                     "quantity": storage_qty,
                     "crop": norm_crop,
                     "location": storage_loc,
-                    "shelf_life": int(requirement.get("holding_days", 7)),
+                    "shelf_life": storage_days,
+                    "negotiation_id": neg_id,
                 }
-                warehouse_assignment = await assign_storage(storage_req)
+                warehouse_assignment = await assign_storage(
+                    storage_req,
+                    booked_by=requirement.get("user_id") or requirement.get("buyer_id"),
+                )
+                agent_statuses["WAREHOUSE"] = "COMPLETED"
                 if neg_id:
                     await _broadcast_safe({
                         "event": "WAREHOUSE_ASSIGNED",
@@ -1326,14 +1373,18 @@ class BuyerOrchestrationService:
             except Exception as e:
                 logger.warning(f"Downstream warehouse assignment: {e}")
                 warehouse_assignment = {"status": "FAILED", "error": str(e)}
+                agent_statuses["WAREHOUSE"] = "FAILED"
 
-        # 3. Processor Evaluation
+        # 3. Processor Evaluation — strictly requires PROCESSOR permitted AND upstream gate passed
         needs_processing = (
-            (selected_services.get("processor", False) if has_sel_srv else False) or
-            requirement.get("allow_processing", False) or
-            (not winner and requirement.get("allow_processing_fallback", False))
+            bool(selected_services.get("processor", False) or selected_services.get("processing", False))
+            if has_sel_srv
+            else (
+                bool(requirement.get("allow_processing", False))
+                or (not winner and bool(requirement.get("allow_processing_fallback", False)))
+            )
         )
-        if needs_processing and ("PROCESSOR" in permitted_agents or has_sel_srv):
+        if needs_processing and "PROCESSOR" in permitted_agents and downstream_allowed:
             if "PROCESSOR" not in required_agents:
                 required_agents.append("PROCESSOR")
             try:
@@ -1350,6 +1401,7 @@ class BuyerOrchestrationService:
                     "status": "ALLOCATED",
                     "mode": "CATALOG_ALLOCATION"
                 }
+                agent_statuses["PROCESSOR"] = "COMPLETED"
                 if neg_id:
                     await _broadcast_safe({
                         "event": "PROCESSOR_ASSIGNED",
@@ -1359,6 +1411,7 @@ class BuyerOrchestrationService:
             except Exception as e:
                 logger.warning(f"Downstream processor escalation: {e}")
                 processor_assignment = {"status": "FAILED", "error": str(e)}
+                agent_statuses["PROCESSOR"] = "FAILED"
 
         # 6. Build Natural Chat Transcript & Comparison Table
         transcript_lines = [
@@ -1408,14 +1461,31 @@ class BuyerOrchestrationService:
 
         chat_transcript = "\n".join(transcript_lines)
 
+        # Reconcile itemized costs strictly from actual authorized assignments (zero fabrication)
+        alloc_qty = float(winner["executable_quantity"]) if winner else 0.0
+        produce_cost = round(float(winner["final_price"]) * alloc_qty, 2) if winner else 0.0
+        transport_cost = round(float(transport_assignment.get("agreed_price") or transport_assignment.get("agreed_freight") or 0.0), 2) if (transport_assignment and transport_assignment.get("status") not in ("FAILED", "INFEASIBLE", "UNRESOLVED_DEPENDENCY")) else 0.0
+        warehouse_cost = round(
+            float(warehouse_assignment.get("total_daily_cost") or 0.0) * float(warehouse_assignment.get("recommended_days") or 1),
+            2,
+        ) if (warehouse_assignment and warehouse_assignment.get("status") not in ("FAILED", "INFEASIBLE")) else 0.0
+        processor_cost = round(float(processor_assignment.get("total_payment") or 0.0), 2) if (processor_assignment and processor_assignment.get("status") not in ("FAILED", "INFEASIBLE")) else 0.0
+        if transport_assignment and transport_assignment.get("status") not in ("FAILED", "INFEASIBLE", "UNRESOLVED_DEPENDENCY"):
+            agent_statuses["TRANSPORT"] = "COMPLETED"
+        elif transport_assignment and transport_assignment.get("status") in ("FAILED", "INFEASIBLE", "UNRESOLVED_DEPENDENCY"):
+            agent_statuses["TRANSPORT"] = str(transport_assignment.get("status"))
+        total_cost = round(produce_cost + transport_cost + warehouse_cost + processor_cost, 2)
+
         result_payload = {
             "orchestration_id": orch_id,
             "requirement": requirement,
             "crop": norm_crop,
             "requested_quantity": req_qty,
-            "allocated_quantity": float(winner["executable_quantity"]) if winner else 0.0,
-            "remaining_quantity": round(max(0.0, req_qty - float(winner["executable_quantity"])), 2) if winner else req_qty,
+            "allocated_quantity": alloc_qty,
+            "remaining_quantity": round(max(0.0, req_qty - alloc_qty), 2),
             "min_purchase_quantity": min_batch,
+            "reservation_price": reservation_p,
+            "target_price": target_p,
             "candidate_count": candidate_count,
             "negotiations": negotiation_results,
             "executable_deals": [d for d in executable_deals if d.get("is_valid_deal")],
@@ -1424,9 +1494,19 @@ class BuyerOrchestrationService:
             "workflow_mode": workflow_mode,
             "permitted_agents": permitted_agents,
             "required_agents": required_agents,
-            "transport_assignment": transport_assignment if transport_assignment is not None else (sci_result.get("best_option", {}).get("selected_vehicle") if sci_result and sci_result.get("best_option") else None),
-            "warehouse_assignment": warehouse_assignment if warehouse_assignment is not None else (sci_result.get("best_option", {}).get("selected_warehouse") if sci_result and sci_result.get("best_option") else None),
-            "processor_assignment": processor_assignment,
+            "agent_statuses": agent_statuses,
+            "dependencies": dependencies,
+            "cost_breakdown": {
+                "produce_cost": produce_cost,
+                "transport_cost": transport_cost,
+                "warehouse_cost": warehouse_cost,
+                "processor_cost": processor_cost,
+                "total_cost": total_cost,
+            },
+            # Strictly NEVER leak deselected agent suggestions from sci_result into assignments
+            "transport_assignment": transport_assignment if "TRANSPORT" in permitted_agents else None,
+            "warehouse_assignment": warehouse_assignment if "WAREHOUSE" in permitted_agents else None,
+            "processor_assignment": processor_assignment if "PROCESSOR" in permitted_agents else None,
             "supply_chain_intelligence": sci_result,
             "negotiation_memory": memory_strategy,
             "chat_transcript": chat_transcript,

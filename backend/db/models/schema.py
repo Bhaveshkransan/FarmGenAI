@@ -281,6 +281,22 @@ class DBBooking(Base):
     created_at: Mapped[str] = mapped_column(nullable=True)
     updated_at: Mapped[str] = mapped_column(nullable=True)
 
+class DBWarehouseBooking(Base):
+    __tablename__ = "warehouse_bookings"
+    booking_id: Mapped[str] = mapped_column(primary_key=True)
+    warehouse_id: Mapped[str] = mapped_column(nullable=False, index=True)
+    warehouse_name: Mapped[str] = mapped_column(nullable=False)
+    location: Mapped[str] = mapped_column(nullable=True)
+    negotiation_id: Mapped[str] = mapped_column(nullable=True, index=True)
+    booked_by: Mapped[str] = mapped_column(nullable=True, index=True)
+    crop: Mapped[str] = mapped_column(nullable=True)
+    quantity: Mapped[float] = mapped_column(nullable=False)
+    recommended_days: Mapped[int] = mapped_column(nullable=False, default=1)
+    cost_per_kg_per_day: Mapped[float] = mapped_column(nullable=False)
+    total_daily_cost: Mapped[float] = mapped_column(nullable=False)
+    status: Mapped[str] = mapped_column(nullable=False, default="ASSIGNED")
+    created_at: Mapped[str] = mapped_column(nullable=True)
+
 class DBTrustScore(Base):
     __tablename__ = "trust_scores"
     user_id: Mapped[str] = mapped_column(primary_key=True)
