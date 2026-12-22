@@ -4,7 +4,7 @@ import { useAuth } from '../contexts/AuthContext';
 import {
   Bell, LogOut, Sprout, Menu, X,
   LayoutDashboard, Handshake, BarChart3, User,
-  Receipt, Cpu, Settings, Truck, Warehouse, Factory
+  Receipt, Cpu, Settings, Truck, Warehouse, Factory, ClipboardList
 } from 'lucide-react';
 
 // Role-specific navigation — each role ONLY sees their own section
@@ -23,8 +23,9 @@ const NAV_CONFIG: Record<string, { label: string; items: { to: string; label: st
     label: 'Buyer Agent',
     items: [
       { to: '/dashboard/buyer', label: 'My Dashboard', icon: LayoutDashboard },
+      { to: '/buyer/listings', label: 'Active Listings', icon: ClipboardList },
+      { to: '/buyer/negotiations', label: 'Active Negotiations', icon: Handshake },
       { to: '/buyer/matches', label: 'Find Suppliers', icon: BarChart3 },
-      { to: '/buyer/negotiations', label: 'My Deals', icon: Handshake },
       { to: '/transactions', label: 'Transactions', icon: Receipt },
       { to: '/analytics', label: 'Market Intel', icon: BarChart3 },
     ],

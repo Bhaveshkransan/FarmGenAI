@@ -14,9 +14,14 @@ LangChain Integration:
 import json
 import os
 import re
+import threading
 import time
 import requests
 import logging
+
+_GROQ_LOCK = threading.Lock()
+_GROQ_LAST_CALL_TS = 0.0
+_GROQ_MIN_INTERVAL_SEC = float(os.getenv("GROQ_MIN_INTERVAL_SEC", "2.2"))
 try:
     from dotenv import load_dotenv
     load_dotenv(override=False)
@@ -93,8 +98,8 @@ class LLMClient:
         key = self.gemini_key if self.gemini_key is not None else os.getenv("GEMINI_API_KEY", "")
         if not key:
             return None
-        # Try REST endpoint first for gemini-3.6-flash / gemini-flash-lite-latest
-        for model in ["gemini-3.6-flash", "gemini-flash-lite-latest", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]:
+        # Try REST endpoint with current valid Gemini models first
+        for model in ["gemini-2.0-flash", "gemini-2.5-flash", "gemini-flash-lite-latest", "gemini-1.5-flash"]:
             try:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
                 payload = {"contents": [{"parts": [{"text": prompt}]}]}
@@ -125,33 +130,70 @@ class LLMClient:
             logger.warning(f"Gemini generation failed: {e}")
         return None
 
-    def _generate_groq(self, prompt: str, temperature: float = 0.7, max_tokens: int = 150) -> str | None:
+    def _generate_groq(
+        self,
+        prompt: str,
+        temperature: float = 0.7,
+        max_tokens: int = 200,
+        json_mode: bool = False,
+    ) -> dict | None:
+        global _GROQ_LAST_CALL_TS
         key = self.groq_key if self.groq_key is not None else os.getenv("GROQ_API_KEY", "")
         if not key:
             return None
-        models = [
-            os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b"),
-            "qwen/qwen3.8-27b",
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-        ]
+        preferred = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip()
+        models = list(dict.fromkeys([
+            preferred,
+            "openai/gpt-oss-20b",
+        ]))
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-        for model_name in dict.fromkeys(models):
-            try:
-                url = "https://api.groq.com/openai/v1/chat/completions"
-                payload = {
-                    "model": model_name,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": temperature,
-                    "max_tokens": max_tokens,
-                }
-                res = requests.post(url, json=payload, headers=headers, timeout=10)
-                if res.status_code == 200:
-                    choices = res.json().get("choices", [])
-                    if choices:
-                        return choices[0].get("message", {}).get("content", "").strip()
-            except Exception as e:
-                logger.debug(f"Groq model {model_name} failed: {e}")
+        url = "https://api.groq.com/openai/v1/chat/completions"
+
+        for model_name in models:
+            payload = {
+                "model": model_name,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": temperature,
+                "max_tokens": max(max_tokens, 512),
+            }
+            if "gpt-oss" in model_name:
+                payload["reasoning_effort"] = "low"
+            if json_mode:
+                payload["response_format"] = {"type": "json_object"}
+
+            # Bounded retry with backoff for HTTP 429 (max 1 retry so parallel runs stay responsive)
+            for attempt in range(2):
+                with _GROQ_LOCK:
+                    now = time.monotonic()
+                    wait = _GROQ_MIN_INTERVAL_SEC - (now - _GROQ_LAST_CALL_TS)
+                    if wait > 0:
+                        time.sleep(wait)
+                    _GROQ_LAST_CALL_TS = time.monotonic()
+                try:
+                    res = requests.post(url, json=payload, headers=headers, timeout=15)
+                    if res.status_code == 200:
+                        body = res.json()
+                        choices = body.get("choices", [])
+                        if choices:
+                            content = (choices[0].get("message", {}).get("content") or "").strip()
+                            if content:
+                                return {
+                                    "text": content,
+                                    "model": model_name,
+                                    "usage": body.get("usage") or {},
+                                }
+                        break
+                    if res.status_code == 429 and attempt < 1:
+                        retry_after = res.headers.get("Retry-After")
+                        sleep_s = min(3.0, float(retry_after)) if retry_after and retry_after.replace(".", "", 1).isdigit() else 2.5
+                        logger.warning(f"Groq HTTP 429 on {model_name}; backing off {sleep_s:.1f}s (attempt {attempt + 1}/2)")
+                        time.sleep(sleep_s)
+                        continue
+                    logger.debug(f"Groq model {model_name} HTTP {res.status_code}")
+                    break
+                except Exception as e:
+                    logger.debug(f"Groq model {model_name} failed: {e}")
+                    break
         return None
 
     def _generate_ollama(self, prompt: str, model: str = None, temperature: float = 0.7, max_tokens: int = 120) -> str | None:
@@ -179,7 +221,14 @@ class LLMClient:
             logger.warning(f"Ollama generation failed ({self.ollama_url}, model={target_model}, timeout={self.ollama_timeout}s): {e}")
         return None
 
-    def generate_with_meta(self, prompt: str, model: str = None, temperature: float = 0.7, max_tokens: int = 120) -> dict:
+    def generate_with_meta(
+        self,
+        prompt: str,
+        model: str = None,
+        temperature: float = 0.7,
+        max_tokens: int = 200,
+        json_mode: bool = False,
+    ) -> dict:
         """
         Generate text completion with explicit provider routing and structured fallback metadata.
         """
@@ -217,10 +266,16 @@ class LLMClient:
                 if not (self.groq_key or os.getenv("GROQ_API_KEY", "")):
                     attempts.append({"provider": "groq", "status": "skipped", "reason": "GROQ_API_KEY not set"})
                     continue
-                res = self._generate_groq(prompt, temperature=temperature, max_tokens=max_tokens)
-                if res:
-                    meta.update({"text": res, "used_provider": "groq", "model": os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b"), "fallback_used": p != primary})
-                    attempts.append({"provider": "groq", "status": "ok"})
+                res = self._generate_groq(prompt, temperature=temperature, max_tokens=max_tokens, json_mode=json_mode)
+                if res and res.get("text"):
+                    meta.update({
+                        "text": res["text"],
+                        "used_provider": "groq",
+                        "model": res.get("model"),
+                        "usage": res.get("usage") or {},
+                        "fallback_used": p != primary,
+                    })
+                    attempts.append({"provider": "groq", "status": "ok", "model": res.get("model")})
                     break
                 attempts.append({"provider": "groq", "status": "failed", "reason": "request failed or empty"})
             elif p == "ollama":
@@ -254,6 +309,100 @@ class LLMClient:
 
     def get_completion(self, prompt: str, **kwargs) -> str | None:
         return self.generate(prompt, **kwargs)
+
+    def structured_negotiation_turn(
+        self,
+        *,
+        role: str,
+        system_context: str,
+        conversation_history: list[dict],
+        allowed_actions: tuple[str, ...] = ("OFFER", "COUNTER", "ACCEPT", "REJECT", "REQUEST_INFORMATION"),
+        temperature: float = 0.55,
+        max_tokens: int = 220,
+    ) -> dict:
+        """Execute a single structured multi-agent negotiation turn via the configured LLM.
+
+        Returns a dict with:
+          - action: one of allowed_actions (or None if LLM failed/unavailable)
+          - proposed_price: float | None
+          - message: str | None
+          - reasoning: str | None
+          - llm_used: bool (True ONLY when an actual LLM returned valid JSON)
+          - provider: str | None
+          - model: str | None
+          - fallback_used: bool
+          - error: str | None
+        """
+        history_lines = []
+        for turn in conversation_history[-6:]:
+            p_str = f" [₹{turn['price']}]" if turn.get("price") is not None else ""
+            history_lines.append(f"- R{turn.get('round', 1)} {turn.get('sender', '?')} ({turn.get('decision', 'MSG')}){p_str}: {turn.get('text', '')}")
+        history_block = "\n".join(history_lines) if history_lines else "(No prior messages — you are opening this negotiation.)"
+
+        prompt = (
+            f"You are negotiating as the {role} AI representative in a real Maharashtra agricultural marketplace.\n"
+            f"Context and private constraints (NEVER disclose private limits to the other party):\n{system_context}\n\n"
+            f"Conversation so far:\n{history_block}\n\n"
+            f"Choose ONE action from: {', '.join(allowed_actions)}.\n"
+            f"Rules:\n"
+            f"- Respond directly to the previous message with concise, natural business language (1-2 sentences).\n"
+            f"- Do NOT start with 'Namaste'.\n"
+            f"- Do NOT invent facts (no fake breakdowns, certifications, or other bookings).\n"
+            f"- Only use ACCEPT if matching the exact previous offered price.\n"
+            f"- Return STRICT JSON only (use a real number from your context for proposed_price):\n"
+            f'{{"action": "OFFER|COUNTER|ACCEPT|REJECT|REQUEST_INFORMATION", "proposed_price": <number>, "message": "...", "reasoning": "..."}}'
+        )
+
+        # Fast path: when Groq/Gemini is configured, avoid falling back to 30s CPU Ollama per turn.
+        old_strict = self.strict_provider
+        if self.provider in ("groq", "gemini") and (self.groq_key or self.gemini_key):
+            self.strict_provider = True
+        try:
+            meta = self.generate_with_meta(prompt, temperature=temperature, max_tokens=max(max_tokens, 512), json_mode=True)
+        finally:
+            self.strict_provider = old_strict
+        raw = meta.get("text")
+        if raw:
+            try:
+                m = re.search(r"\{.*\}", raw, re.DOTALL)
+                if m:
+                    parsed = json.loads(m.group())
+                    action = str(parsed.get("action") or "").strip().upper()
+                    if action not in allowed_actions:
+                        action = "COUNTER"
+                    raw_price = parsed.get("proposed_price")
+                    proposed_price = None
+                    if raw_price not in (None, "", "null"):
+                        proposed_price = float(str(raw_price).replace(",", "").replace("₹", "").strip())
+                    msg = str(parsed.get("message") or "").strip()
+                    if msg and "namaste!" not in msg.lower():
+                        return {
+                            "action": action,
+                            "proposed_price": proposed_price,
+                            "message": msg[:360],
+                            "reasoning": str(parsed.get("reasoning") or "").strip()[:240],
+                            "llm_used": True,
+                            "provider": meta.get("used_provider"),
+                            "model": meta.get("model"),
+                            "usage": meta.get("usage") or {},
+                            "fallback_used": bool(meta.get("fallback_used")),
+                            "error": None,
+                        }
+            except Exception as exc:
+                logger.debug(f"Failed to parse structured LLM negotiation JSON: {exc}")
+
+        return {
+            "action": None,
+            "proposed_price": None,
+            "message": None,
+            "reasoning": None,
+            "llm_used": False,
+            "provider": meta.get("used_provider"),
+            "model": meta.get("model"),
+            "usage": meta.get("usage") or {},
+            "fallback_used": True,
+            "error": meta.get("error") or "LLM unavailable or invalid JSON response",
+        }
 
     # ------------------------------------------------------------------ #
     #  Structured negotiation reasoning                                   #

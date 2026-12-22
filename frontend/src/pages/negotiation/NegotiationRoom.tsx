@@ -603,10 +603,14 @@ export default function NegotiationRoom() {
             apmc_cess_per_kg: cess,
             landed_cost_per_kg: landed,
             total_landed_cost: Math.round(landed * cropQty),
-            status: b.is_best ? "Deal Confirmed" : (b.is_disqualified ? "Exceeded Budget" : (b.status || "Negotiating")),
-            is_best: Boolean(b.is_best || idx === 0),
-            disqualification_reason: b.disqualification_reason || null,
-            rounds_count: b.rounds_count || (b.rounds ? b.rounds.length : 1),
+            status: b.is_winner || b.is_best ? "Deal Confirmed" : (b.is_disqualified ? "Rejected (Constraint)" : (b.status || "Negotiating")),
+            is_best: Boolean(b.is_winner || b.is_best),
+            is_winner: Boolean(b.is_winner || b.is_best),
+            is_lowest_cost: Boolean(b.is_lowest_cost),
+            selection_label: b.selection_label || null,
+            decision_summary: b.decision_summary || null,
+            disqualification_reason: b.disqualification_reason || b.rejection_reason || null,
+            rounds_count: b.rounds_count || (b.rounds ? b.rounds.length : 0),
             chat_messages: b.chat_messages || []
           };
         });
@@ -684,6 +688,9 @@ export default function NegotiationRoom() {
     return result;
   }, [parallelBranchesData, negState, matchedListings, bestOfferPrice, cropQty, isBuyer]);
   const activeCandidate = topFiveCandidates[selectedCandidateIndex] || topFiveCandidates[0];
+  const winnerCandidate = useMemo(() => {
+    return topFiveCandidates.find((c: any) => c.is_winner || c.is_best) || topFiveCandidates[0] || null;
+  }, [topFiveCandidates]);
   const activeCandidateMessages = useMemo(() => {
     if (branchMessagesMap[selectedCandidateIndex] && branchMessagesMap[selectedCandidateIndex].length > 0) {
       return branchMessagesMap[selectedCandidateIndex];
@@ -691,35 +698,9 @@ export default function NegotiationRoom() {
     if (activeCandidate?.chat_messages && activeCandidate.chat_messages.length > 0) {
       return activeCandidate.chat_messages;
     }
-    return [
-      {
-        id: `init_cand_${selectedCandidateIndex}_1`,
-        sender: isBuyer ? activeCandidate.name : (farmerName || user?.name || "Farmer Producer"),
-        sender_role: "seller",
-        text: isBuyer 
-          ? `Namaste! Initial quote registered at Rs.${activeCandidate.initial_ask}/kg for ${cropQty.toLocaleString()}kg of ${cropName}. Verified APMC Grade A stock located in ${activeCandidate.location}. Transit distance is ${activeCandidate.distance_km} km.`
-          : `Namaste! Listing registered for ${cropQty.toLocaleString()}kg of ${cropName}. Verified APMC Grade A lot ready for dispatch. Minimum floor target is Rs.${targetPrice}/kg.`,
-        price: isBuyer ? activeCandidate.initial_ask : targetPrice,
-        quantity: cropQty,
-        round: 1,
-        decision: "OFFER",
-        time: "10:00"
-      },
-      {
-        id: `init_cand_${selectedCandidateIndex}_2`,
-        sender: isBuyer ? (buyerName || "Buyer Enterprise") : activeCandidate.name,
-        sender_role: "buyer",
-        text: isBuyer
-          ? `Procurement intent received. Buyer target benchmark is Rs.${targetPrice}/kg with reservation ceiling of Rs.${maxAllowedCeiling}/kg. Ready for automated multi-turn discovery.`
-          : `Institutional procurement bid submitted from ${activeCandidate.location}. Our opening offer is Rs.${activeCandidate.offer}/kg for prompt gate delivery.`,
-        price: isBuyer ? targetPrice : activeCandidate.offer,
-        quantity: cropQty,
-        round: 1,
-        decision: "COUNTER",
-        time: "10:01"
-      }
-    ];
-  }, [branchMessagesMap, selectedCandidateIndex, activeCandidate, cropQty, cropName, targetPrice, maxAllowedCeiling, buyerName, isBuyer, farmerName, user?.name]);
+    // Do NOT fabricate artificial Namaste! conversations for negotiations that did not occur.
+    return [];
+  }, [branchMessagesMap, selectedCandidateIndex, activeCandidate]);
   // Candidate Farmers for Buyer Procurement View
   const liveSellers = useMemo(() => {
     if (matchedListings && matchedListings.length > 0) {
@@ -854,140 +835,124 @@ export default function NegotiationRoom() {
       estTransitHours: Math.round((distanceKm / 42) * 10) / 10
     };
   }, [completedPhases, farmerLocation, defaultApmcOrigin]);
-  // Top-5 Intelligent Transport Fleet Vehicles (Dynamically Selected from Real Database Fleet)
+  // Backend-evaluated Transport Candidates (real DB vehicles, adaptive dialogue, real match scores)
+  const { data: transportEvalData } = useQuery({
+    queryKey: ['evaluate-transport', activeId || id, transitRoute.origin, transitRoute.destination, transitRoute.distanceKm, cropQty, cropName],
+    queryFn: async () => {
+      const targetNegId = activeId || id;
+      if (!targetNegId) return null;
+      try {
+        const res = await api.post(`/negotiations/${targetNegId}/evaluate-transport`, {
+          origin: transitRoute.origin,
+          destination: transitRoute.destination,
+          distance_km: transitRoute.distanceKm,
+          quantity_kg: cropQty,
+          crop: cropName,
+        });
+        return res.data?.candidates ? res.data : null;
+      } catch (e) {
+        return null;
+      }
+    },
+    enabled: Boolean((activeId || id) && requestedServices.hasTransport),
+    staleTime: 60000
+  });
+  // Top-5 Intelligent Transport Fleet Vehicles (Backend-Scored, Honest Labels)
   const topFiveVehicles = useMemo(() => {
+    const evalList = transportEvalData?.candidates;
+    if (Array.isArray(evalList) && evalList.length > 0) {
+      return evalList.map((v: any, idx: number) => {
+        const branchInfo = transportBranchStatuses[idx];
+        return {
+          ...v,
+          index: idx,
+          total_freight: branchInfo?.currentFreight !== undefined ? branchInfo.currentFreight : Number(v.total_freight || v.initial_freight || 0),
+          status: branchInfo?.status || v.status,
+          rounds_count: branchInfo?.rounds !== undefined ? branchInfo.rounds : Number(v.rounds_count || 0),
+        };
+      });
+    }
+    // Honest fallback using real candidateVehicles with transparent scoring (never hardcoded 98 - idx * 4)
     const dist = transitRoute.distanceKm || 285;
     const originStr = (transitRoute.origin || '').toLowerCase();
-    // 1. Score each candidate vehicle based on origin location proximity, capacity fit for cropQty, and carrier rating
-    const scored = candidateVehicles.map((v: any) => {
-      let score = 70;
+    const originKeywords = originStr.split(/[\s,]+/).filter((kw: string) => kw.length > 3);
+    const prelim = candidateVehicles.map((v: any) => {
       const cap = Number(v.capacity_kg || 1500);
-      const loc = String(v.current_location || '').toLowerCase();
-      // Proximity score: boost vehicles stationed near origin district (Latur, Nashik, Pune, etc.)
-      const originKeywords = originStr.split(/[\s,]+/);
-      for (const kw of originKeywords) {
-        if (kw.length > 3 && loc.includes(kw)) {
-          score += 25;
-          break;
-        }
-      }
-      // Capacity scoring: optimal vehicle holds 1x to 3x cropQty
-      if (cap >= cropQty && cap <= cropQty * 3) {
-        score += 20;
-      } else if (cap >= cropQty * 0.85) {
-        score += 10;
-      } else {
-        score -= 30; // Cannot hold shipment
-      }
-      // Rating bonus
-      score += (Number(v.rating || 4.5) - 4.0) * 10;
-      return { vehicle: v, score };
-    });
-    // Sort descending by score
-    scored.sort((a, b) => b.score - a.score);
-    // 2. Select top 5 with diversity across vehicle classes
-    const selected: any[] = [];
-    const seenTypes = new Set<string>();
-    for (const item of scored) {
-      const vType = (item.vehicle.vehicle_type || '').toLowerCase();
-      if (!seenTypes.has(vType) && selected.length < 5) {
-        seenTypes.add(vType);
-        selected.push(item.vehicle);
-      }
-    }
-    // Fill remaining slots up to 5 if needed
-    for (const item of scored) {
-      if (!selected.includes(item.vehicle) && selected.length < 5) {
-        selected.push(item.vehicle);
-      }
-    }
-    // Fallback if candidateVehicles had fewer than 5
-    const finalFleet = selected.slice(0, 5);
-    return finalFleet.map((v: any, idx: number) => {
       const rate = Number(v.ratePerKm || 24);
       const baseFreight = Math.round(rate * dist);
+      const loc = String(v.current_location || '');
+      const nearOrigin = originKeywords.some((kw: string) => loc.toLowerCase().includes(kw));
+      const isCapacityFit = cap >= cropQty;
+      return { v, cap, rate, baseFreight, loc, nearOrigin, isCapacityFit };
+    });
+    const eligibleFreight = prelim.filter((p) => p.isCapacityFit).map((p) => p.baseFreight);
+    const lowestFreight = eligibleFreight.length > 0 ? Math.min(...eligibleFreight) : Math.min(...prelim.map((p) => p.baseFreight));
+    const scored = prelim.map((p) => {
+      const costPts = Math.min(100, (lowestFreight / Math.max(1, p.baseFreight)) * 100) * 0.45;
+      const overage = p.cap / Math.max(1, cropQty);
+      const capPts = !p.isCapacityFit ? 0 : (overage <= 1.8 ? 25 : overage <= 3.0 ? 20 : 13);
+      const proxPts = p.nearOrigin ? 15 : 7;
+      const ratPts = Math.min(15, ((Number(p.v.rating || 4.0)) / 5.0) * 15);
+      const match = Math.max(1, Math.min(99, Math.round(p.isCapacityFit ? (costPts + capPts + proxPts + ratPts) : Math.min(39, costPts + proxPts + ratPts))));
+      return { ...p, match };
+    });
+    scored.sort((a, b) => (a.isCapacityFit === b.isCapacityFit ? (b.match - a.match || a.baseFreight - b.baseFreight) : (a.isCapacityFit ? -1 : 1)));
+    const slice = scored.slice(0, 5);
+    const eligibleSlice = slice.filter((p) => p.isCapacityFit);
+    const winnerId = eligibleSlice.length > 0 ? eligibleSlice[0].v.vehicle_id : null;
+    const lowestId = eligibleSlice.length > 0 ? eligibleSlice.reduce((min, cur) => (cur.baseFreight < min.baseFreight ? cur : min)).v.vehicle_id : null;
+    return slice.map((p, idx) => {
+      const isWinner = Boolean(winnerId && p.v.vehicle_id === winnerId);
+      const isLowest = Boolean(lowestId && p.v.vehicle_id === lowestId);
       const branchInfo = transportBranchStatuses[idx];
-      const isWinner = idx === 0;
-      const negotiatedFreight = isWinner ? Math.round(baseFreight * 0.91) : Math.round(baseFreight * 0.94);
-      const currentFreight = branchInfo?.currentFreight !== undefined ? branchInfo.currentFreight : negotiatedFreight;
-      const status = branchInfo?.status || (isWinner ? 'Deal Confirmed' : (idx <= 2 ? 'Countered' : 'Above Target'));
-      const rounds = branchInfo?.rounds || 2;
       return {
-        vehicle_id: v.vehicle_id || `V0${idx + 1}`,
-        vehicle_name: v.vehicle_name,
-        vehicle_type: v.vehicle_type,
-        capacity_kg: Number(v.capacity_kg || 1500),
-        ratePerKm: rate,
-        rating: Number(v.rating || 4.8),
-        refrigerated: Boolean(v.refrigerated),
-        isCapacityFit: Number(v.capacity_kg || 1500) >= cropQty * 0.85,
-        transporterCompany: v.transporterCompany || `${(v.vehicle_name || 'Agro').split(' ')[0]} Agro Haulage Logistics`,
-        current_location: v.current_location || 'Maharashtra Transit Corridor',
+        vehicle_id: p.v.vehicle_id || `V0${idx + 1}`,
+        vehicle_name: p.v.vehicle_name,
+        vehicle_type: p.v.vehicle_type,
+        capacity_kg: p.cap,
+        ratePerKm: p.rate,
+        rating: Number(p.v.rating || 0) || null,
+        refrigerated: Boolean(p.v.refrigerated),
+        isCapacityFit: p.isCapacityFit,
+        transporterCompany: p.v.transporterCompany || p.v.vehicle_name,
+        current_location: p.loc || 'Location not specified',
         index: idx,
         distance_km: dist,
-        total_freight: currentFreight,
-        initial_freight: baseFreight,
-        match: Math.max(80, Math.round(98 - idx * 4)),
+        total_freight: branchInfo?.currentFreight !== undefined ? branchInfo.currentFreight : p.baseFreight,
+        initial_freight: p.baseFreight,
+        match: p.match,
         is_best: isWinner,
-        status,
-        rounds_count: rounds
+        is_winner: isWinner,
+        is_lowest_cost: isLowest,
+        selection_label: isWinner && isLowest ? 'Lowest Freight & Best Match' : isWinner ? 'Best Overall Match' : isLowest ? 'Lowest Freight' : null,
+        status: branchInfo?.status || (isWinner ? 'Selected' : (p.isCapacityFit ? 'Pending Eval' : 'Rejected (Capacity)')),
+        rounds_count: branchInfo?.rounds || 0,
+        chat_messages: [],
+        decision_summary: null,
       };
     });
-  }, [candidateVehicles, transitRoute.distanceKm, transitRoute.origin, cropQty, transportBranchStatuses]);
-  // Active Vehicle Selection
+  }, [transportEvalData, candidateVehicles, transitRoute.distanceKm, transitRoute.origin, cropQty, transportBranchStatuses]);
+  // Active Vehicle Selection (VIEWED candidate — separate from backend-confirmed WINNER!)
   const activeVehicle = useMemo(() => {
     return topFiveVehicles[selectedTransportIndex] || topFiveVehicles[0];
   }, [selectedTransportIndex, topFiveVehicles]);
+  const winnerVehicle = useMemo(() => {
+    return topFiveVehicles.find((v: any) => v.is_winner || v.is_best) || null;
+  }, [topFiveVehicles]);
   // Standard Initial Freight Quote
   const standardFreight = useMemo(() => {
     return activeVehicle?.total_freight || Math.round((activeVehicle?.ratePerKm || 24) * transitRoute.distanceKm);
   }, [activeVehicle, transitRoute]);
-  // Active Transport Isolated Chat Stream with Rich Multi-Turn Negotiation Transcripts
+  // Active Transport Isolated Chat Stream (ONLY real persisted/evaluated backend messages — no fake Namaste templates)
   const activeTransportMessages = useMemo(() => {
     if (transportBranchMessages[selectedTransportIndex] && transportBranchMessages[selectedTransportIndex].length > 0) {
       return transportBranchMessages[selectedTransportIndex];
     }
-    const v = activeVehicle;
-    if (!v) return [];
-    const baseFreight = v.initial_freight || Math.round(v.ratePerKm * transitRoute.distanceKm);
-    const counterOffer1 = Math.round(baseFreight * 0.90);
-    const carrierOffer2 = Math.round(baseFreight * 0.94);
-    const finalOffer = Math.round(baseFreight * 0.91);
-    return [
-      {
-        id: `trans_init_${v.vehicle_id}_${selectedTransportIndex}_1`,
-        sender: 'Transport Dispatcher',
-        text: `Namaste! I am the Transport Dispatch Agent representing ${v.vehicle_name} (${v.vehicle_type}). We have confirmed fleet availability at ${transitRoute.origin} for ${cropQty.toLocaleString()} kg payload. Our initial haulage quote to ${transitRoute.destination} (~${transitRoute.distanceKm} km) is Rs.${v.ratePerKm}/km, totaling Rs.${baseFreight.toLocaleString()} (inclusive of Fastag toll & driver batta).`,
-        time: '12:40 PM',
-        price: baseFreight
-      },
-      {
-        id: `trans_init_${v.vehicle_id}_${selectedTransportIndex}_2`,
-        sender: 'Buyer Agent',
-        text: `We counter-propose Rs.${counterOffer1.toLocaleString()} (Rs.${(counterOffer1 / transitRoute.distanceKm).toFixed(2)}/km) based on government diesel benchmark (Rs.92.4/L) and return haulage load factors on the ${transitRoute.origin} corridor.`,
-        time: '12:41 PM',
-        price: counterOffer1
-      },
-      {
-        id: `trans_init_${v.vehicle_id}_${selectedTransportIndex}_3`,
-        sender: 'Transport Dispatcher',
-        text: v.is_best 
-          ? `Deal Accepted! Counter of Rs.${finalOffer.toLocaleString()} (Rs.${(finalOffer / transitRoute.distanceKm).toFixed(2)}/km) accepted for ${v.vehicle_name}. Fastag dispatch slot secured.`
-          : `Counter-offer: Best haulage rate for ${v.vehicle_name} is Rs.${carrierOffer2.toLocaleString()} (Rs.${(carrierOffer2 / transitRoute.distanceKm).toFixed(2)}/km). Highway tolls and driver batta prevent further discount.`,
-        time: '12:42 PM',
-        price: v.is_best ? finalOffer : carrierOffer2
-      },
-      {
-        id: `trans_init_${v.vehicle_id}_${selectedTransportIndex}_4`,
-        sender: 'Buyer Agent',
-        text: v.is_best
-          ? `Freight terms finalized with ${v.vehicle_name}. Consignment dispatch slot locked.`
-          : `Counter recorded. Evaluating this bid against lower freight candidates in the fleet.`,
-        time: '12:43 PM',
-        price: v.is_best ? finalOffer : carrierOffer2
-      }
-    ];
-  }, [selectedTransportIndex, transportBranchMessages, activeVehicle, transitRoute, cropQty]);
+    if (activeVehicle?.chat_messages && activeVehicle.chat_messages.length > 0) {
+      return activeVehicle.chat_messages;
+    }
+    return [];
+  }, [selectedTransportIndex, transportBranchMessages, activeVehicle]);
   // ---------------------------------------------------------------------------
   // Independent Landed Cost Recalculation (Strict Persisted State Based)
   // ---------------------------------------------------------------------------
@@ -1021,19 +986,15 @@ export default function NegotiationRoom() {
   }, [isProduceAgreed, isTransportAgreed, requestedServices, transportRecord, farmerRecord]);
   // Initialize Transport Conversation when activePhase becomes TRANSPORT
   useEffect(() => {
-    if (activePhase === 'TRANSPORT' && transportMessages.length === 0) {
+    if (activePhase === 'TRANSPORT' && transportMessages.length === 0 && activeVehicle) {
       const initialAsk = standardFreight;
-      setTransportBuyerOffer(String(Math.round(initialAsk * 0.90)));
-      setTransportMessages([
-        {
-          sender: 'Transport Dispatcher',
-          text: `Namaste! I am the Transport Dispatch Agent representing ${activeVehicle.vehicle_name} (${activeVehicle.vehicle_type}). We have confirmed availability at ${transitRoute.origin}. Our haulage rate to ${transitRoute.destination} (~${transitRoute.distanceKm} km) is Rs.${activeVehicle.ratePerKm}/km, totaling Rs.${initialAsk.toLocaleString()} (inclusive of highway toll and e-Way compliance).`,
-          time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-        }
-      ]);
+      setTransportBuyerOffer(String(Math.round(initialAsk * 0.94)));
+      if (Array.isArray(activeVehicle.chat_messages) && activeVehicle.chat_messages.length > 0) {
+        setTransportMessages(activeVehicle.chat_messages);
+      }
       setLiveTerminalLogs(prev => [
         ...prev,
-        { time: new Date().toLocaleTimeString(), tag: 'Transport Match', text: `[Transport Agent] Matched ${activeVehicle.vehicle_name} for ${cropQty}kg payload (${transitRoute.origin} -> ${transitRoute.destination}, ${transitRoute.distanceKm}km).`, color: 'text-blue-400' }
+        { time: new Date().toLocaleTimeString(), tag: 'Transport Match', text: `[Transport Agent] Evaluating ${activeVehicle.vehicle_name} (${activeVehicle.capacity_kg} kg cap) for ${cropQty} kg (${transitRoute.origin} -> ${transitRoute.destination}, ${transitRoute.distanceKm} km).`, color: 'text-blue-400' }
       ]);
     }
   }, [activePhase, activeVehicle, standardFreight, transitRoute, cropQty, transportMessages.length]);
@@ -1221,85 +1182,57 @@ export default function NegotiationRoom() {
         crop: cropName,
         quantity: cropQty
       });
-      const suppliers = res.data?.suppliers || [];
-      const winner = res.data?.winner || suppliers[0];
-      const winningPrice = Number(winner?.negotiated_price || winner?.final_price || bestOfferPrice || targetPrice);
-      const supplier = winner?.name || winner?.seller_name || farmerName;
+      const suppliers = res.data?.suppliers || res.data?.negotiations || [];
+      const winner = res.data?.winner || suppliers.find((s: any) => s.is_winner || s.is_best) || null;
+      const realWinnerMessages = Array.isArray(winner?.chat_messages) ? winner.chat_messages : [];
 
-      // Extract real chat turns from the winner or build realistic live multi-turn negotiation
-      const liveTurns = [
-        {
-          sender: supplier,
-          text: `Namaste! Offering ${cropQty.toLocaleString()} kg of Grade-A ${cropName} at Rs.${(winningPrice * 1.07).toFixed(1)}/kg from ${farmerLocation}. Verified APMC origin lot.`,
-          price: Number((winningPrice * 1.07).toFixed(1))
-        },
-        {
-          sender: isBuyer ? 'Buyer Agent' : 'Procurement Buyer',
-          text: `Analyzing APMC modal spread and quality grade. Counter-proposing Rs.${(winningPrice * 0.94).toFixed(1)}/kg based on regional price intelligence.`,
-          price: Number((winningPrice * 0.94).toFixed(1))
-        },
-        {
-          sender: supplier,
-          text: `Considering transport distance and immediate load readiness, our adjusted firm quote is Rs.${winningPrice}/kg.`,
-          price: winningPrice
-        },
-        {
-          sender: isBuyer ? 'Buyer Agent' : 'Procurement Buyer',
-          text: `Deal Accepted! Confirmed Rs.${winningPrice}/kg for ${cropQty.toLocaleString()} kg lot. Executing Maharashtra Model APMC electronic contract.`,
-          price: winningPrice
+      // Populate per-branch isolated messages from the real backend response
+      const branchMap: Record<number, any[]> = {};
+      suppliers.forEach((s: any, i: number) => {
+        if (Array.isArray(s?.chat_messages) && s.chat_messages.length > 0) {
+          branchMap[i] = s.chat_messages;
         }
-      ];
+      });
+      if (Object.keys(branchMap).length > 0) {
+        setBranchMessagesMap(prev => ({ ...prev, ...branchMap }));
+      }
 
-      // Stream live turns sequentially into the chat and terminal so the user watches live negotiation
-      liveTurns.forEach((turn, idx) => {
-        setTimeout(() => {
-          setMessages(prev => [
-            ...prev,
-            {
-              sender: turn.sender,
-              text: turn.text,
-              price: turn.price,
-              time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-            }
-          ]);
+      if (!winner) {
+        setIsParallelRunning(false);
+        setLiveTerminalLogs(prev => [
+          ...prev,
+          { time: new Date().toLocaleTimeString(), tag: 'Outcome', text: `No eligible winning supplier found (${res.data?.status || 'NO_EXECUTABLE_DEAL'}).`, color: 'text-amber-400' }
+        ]);
+        return;
+      }
+
+      const winningPrice = Number(winner?.final_price || winner?.negotiated_price || 0);
+      const supplier = winner?.seller_name || winner?.name || farmerName;
+      if (realWinnerMessages.length > 0) {
+        setMessages(realWinnerMessages);
+        realWinnerMessages.forEach((turn: any) => {
           setLiveTerminalLogs(prev => [
             ...prev,
             {
-              time: new Date().toLocaleTimeString(),
-              tag: turn.sender.includes('Buyer') ? 'Buyer RL' : 'Farmer RL',
-              text: `Round ${Math.floor(idx / 2) + 1}: ${turn.sender} - Rs.${turn.price}/kg`,
-              color: turn.sender.includes('Buyer') ? 'text-blue-400' : 'text-emerald-400'
+              time: turn.time || new Date().toLocaleTimeString(),
+              tag: turn.sender_role === 'buyer' ? 'Buyer Agent' : 'Farmer Agent',
+              text: `R${turn.round || 1}: ${turn.sender} — ${turn.price ? `₹${turn.price}/kg ` : ''}(${turn.decision || 'MSG'})`,
+              color: turn.sender_role === 'buyer' ? 'text-blue-400' : 'text-emerald-400'
             }
           ]);
-
-          if (idx === liveTurns.length - 1) {
-            setIsParallelRunning(false);
-            setTimeout(() => {
-              handleFarmerDealFinalized(winningPrice, supplier);
-            }, 800);
-          }
-        }, (idx + 1) * 750);
-      });
-    } catch (err) {
+        });
+      }
+      setIsParallelRunning(false);
+      if (winningPrice > 0) {
+        handleFarmerDealFinalized(winningPrice, supplier);
+      }
+    } catch (err: any) {
       console.warn('Parallel procurement runner:', err);
-      const fallbackPrice = bestOfferPrice || targetPrice || 50;
-      const supplier = farmerName || 'Producer';
-      const fallbackTurns = [
-        { sender: supplier, text: `Initial offer for ${cropQty} kg ${cropName}: Rs.${(fallbackPrice * 1.06).toFixed(1)}/kg.`, price: Number((fallbackPrice * 1.06).toFixed(1)) },
-        { sender: 'Buyer Agent', text: `Counter-bidding at statutory target: Rs.${fallbackPrice}/kg.`, price: fallbackPrice },
-        { sender: supplier, text: `Agreement reached at Rs.${fallbackPrice}/kg. Contract locked.`, price: fallbackPrice }
-      ];
-      fallbackTurns.forEach((turn, idx) => {
-        setTimeout(() => {
-          setMessages(prev => [...prev, { sender: turn.sender, text: turn.text, price: turn.price, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }]);
-          if (idx === fallbackTurns.length - 1) {
-            setIsParallelRunning(false);
-            setTimeout(() => {
-              handleFarmerDealFinalized(fallbackPrice, supplier);
-            }, 800);
-          }
-        }, (idx + 1) * 650);
-      });
+      setIsParallelRunning(false);
+      setLiveTerminalLogs(prev => [
+        ...prev,
+        { time: new Date().toLocaleTimeString(), tag: 'Error', text: `Backend procurement call failed: ${err?.response?.data?.detail || err?.message || 'Unknown error'}. No fake agreement fabricated.`, color: 'text-rose-400' }
+      ]);
     }
   };
   const handleFarmerDealFinalized = async (agreedPrice: number, supplier: string) => {
@@ -1398,82 +1331,64 @@ export default function NegotiationRoom() {
       ...prev,
       { time: new Date().toLocaleTimeString(), tag: 'Fleet Engine', text: `Starting autonomous multi-carrier freight negotiation across top 5 vehicles for ${cropQty.toLocaleString()} kg ${cropName}...`, color: 'text-blue-400' }
     ]);
-    const vehicles = [...topFiveVehicles];
-    const delays = [300, 600, 900, 1200, 1500];
-
-    // For other vehicles, populate their branches
-    vehicles.forEach((v, idx) => {
-      const baseFreight = v.initial_freight || Math.round(v.ratePerKm * transitRoute.distanceKm);
-      const isWinning = idx === 0;
-      const carrierCounter = Math.round(baseFreight * (isWinning ? 0.91 : 0.94));
-
-      setTimeout(() => {
-        const msgs = [
-          {
-            id: `trans_init_${v.vehicle_id}_${idx}`,
-            sender: 'Transport Dispatcher',
-            text: `Namaste! Transport Dispatch Agent for ${v.vehicle_name} (${v.vehicle_type}). Available at ${transitRoute.origin}. Our haulage quote to ${transitRoute.destination} is Rs.${v.ratePerKm}/km, totaling Rs.${baseFreight.toLocaleString()} (inclusive of Fastag toll & driver batta).`,
-            time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            price: baseFreight
-          },
-          {
-            id: `para_t_${idx}_1`,
-            sender: 'Buyer Agent',
-            text: `Counter-proposing Rs.${Math.round(baseFreight * 0.90).toLocaleString()} (Rs.${((baseFreight * 0.90) / transitRoute.distanceKm).toFixed(2)}/km) for immediate dispatch slot.`,
-            time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            price: Math.round(baseFreight * 0.90)
-          },
-          {
-            id: `para_t_${idx}_2`,
-            sender: 'Transport Dispatcher',
-            text: isWinning
-              ? `Deal Confirmed! Agreed haulage fee of Rs.${carrierCounter.toLocaleString()} for ${v.vehicle_name}. Booking vehicle and assigning driver.`
-              : `Carrier threshold limit reached. Firm dispatch quote stands at Rs.${carrierCounter.toLocaleString()}.`,
-            time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            price: carrierCounter
-          }
-        ];
-
-        setTransportBranchMessages(prev => ({ ...prev, [idx]: msgs }));
-        setTransportBranchStatuses(prev => ({
-          ...prev,
-          [idx]: {
-            status: isWinning ? 'Deal Confirmed' : 'Countered',
-            currentFreight: carrierCounter,
-            rounds: 2
-          }
-        }));
-
+    try {
+      const targetNegId = activeId || id;
+      const res = await api.post(`/negotiations/${targetNegId}/evaluate-transport`, {
+        origin: transitRoute.origin,
+        destination: transitRoute.destination,
+        distance_km: transitRoute.distanceKm,
+        quantity_kg: cropQty,
+        crop: cropName,
+      });
+      const evaluated: any[] = res.data?.candidates || [];
+      const newMsgs: Record<number, any[]> = {};
+      const newStatuses: Record<number, any> = {};
+      evaluated.forEach((v: any, idx: number) => {
+        newMsgs[idx] = Array.isArray(v.chat_messages) ? v.chat_messages : [];
+        newStatuses[idx] = {
+          status: v.status,
+          currentFreight: Number(v.total_freight || v.initial_freight || 0),
+          rounds: Number(v.rounds_count || 0),
+        };
+      });
+      setTransportBranchMessages(newMsgs);
+      setTransportBranchStatuses(newStatuses);
+      const winnerIdx = evaluated.findIndex((v: any) => v.is_winner || v.is_best);
+      if (winnerIdx >= 0) {
+        const winningV = evaluated[winnerIdx];
+        const winningFreight = Number(winningV.total_freight || 0);
+        setSelectedTransportIndex(winnerIdx);
+        setTransportStatus('AGREED');
+        setTransportAgreement({
+          vehicle: winningV,
+          agreedFreight: winningFreight,
+          distanceKm: transitRoute.distanceKm,
+          transitHours: transitRoute.estTransitHours,
+        });
         setLiveTerminalLogs(prev => [
           ...prev,
           {
             time: new Date().toLocaleTimeString(),
-            tag: `Carrier #${idx + 1}`,
-            text: isWinning
-              ? `[Winner] ${v.vehicle_name}: Deal confirmed at Rs.${carrierCounter.toLocaleString()}! Saved Rs.${(baseFreight - carrierCounter).toLocaleString()}`
-              : `[Screened] ${v.vehicle_name}: Countered Rs.${carrierCounter.toLocaleString()} (${v.vehicle_type}).`,
-            color: isWinning ? 'text-emerald-400' : 'text-blue-300'
-          }
+            tag: 'Winner',
+            text: `${winningV.vehicle_name}: ${winningV.selection_label || 'Best Overall Match'} at Rs.${winningFreight.toLocaleString()} (${winningV.match}% score, ${winningV.rounds_count} rounds).`,
+            color: 'text-emerald-400',
+          },
         ]);
-
-        if (idx === vehicles.length - 1) {
-          setIsParallelTransportRunning(false);
-          setSelectedTransportIndex(0);
-          const winningV = vehicles[0];
-          const winningFreight = Math.round((winningV.initial_freight || baseFreight) * 0.91);
-          setTransportStatus('AGREED');
-          setTransportAgreement({
-            vehicle: winningV,
-            agreedFreight: winningFreight,
-            distanceKm: transitRoute.distanceKm,
-            transitHours: transitRoute.estTransitHours
-          });
-          setTimeout(() => {
-            handleAcceptTransportDeal(winningFreight, winningV);
-          }, 800);
-        }
-      }, delays[idx]);
-    });
+        handleAcceptTransportDeal(winningFreight, winningV);
+      } else {
+        setLiveTerminalLogs(prev => [
+          ...prev,
+          { time: new Date().toLocaleTimeString(), tag: 'Transport', text: 'No eligible transport carrier satisfied payload & budget constraints.', color: 'text-amber-400' },
+        ]);
+      }
+    } catch (err: any) {
+      setLiveTerminalLogs(prev => [
+        ...prev,
+        { time: new Date().toLocaleTimeString(), tag: 'Error', text: `Transport evaluation failed: ${err?.response?.data?.detail || err?.message || 'Unknown error'}.`, color: 'text-rose-400' },
+      ]);
+    } finally {
+      setIsParallelTransportRunning(false);
+    }
   };
   const handleTransportCounter = async (offerAmt?: number) => {
     const v = activeVehicle;
@@ -2106,9 +2021,11 @@ export default function NegotiationRoom() {
                         : 'border-slate-200/80 bg-white hover:border-slate-300 hover:shadow-sm'
                     }`}
                   >
-                    {v.is_best && (
-                      <div className="absolute -top-2.5 right-2 px-2 py-0.5 bg-amber-500 text-white text-[9px] font-black rounded-full shadow-xs flex items-center gap-1">
-                        <Trophy size={10} /> BEST FREIGHT
+                    {v.selection_label && (
+                      <div className={`absolute -top-2.5 right-2 px-2 py-0.5 text-white text-[9px] font-black rounded-full shadow-xs flex items-center gap-1 ${
+                        v.is_winner ? 'bg-amber-500' : 'bg-emerald-600'
+                      }`}>
+                        <Trophy size={10} /> {v.selection_label.toUpperCase()}
                       </div>
                     )}
                     <div>
@@ -2328,7 +2245,7 @@ export default function NegotiationRoom() {
                   </h3>
                   <p className="text-[11px] text-slate-500">
                     {isBuyer
-                      ? 'Ranked by multi-attribute RL utility (distance, APMC modal spread, landed cost, and freshness). Click any candidate to view isolated WhatsApp-style conversation.'
+                      ? 'Ranked by multi-factor utility (distance, landed cost, payload/availability, and freshness). Click any candidate to view its isolated conversation.'
                       : 'Ranked by buyer bid premium, creditworthiness, and transit proximity to your farm lot. Click any buyer to review parallel negotiation.'}
                   </p>
                 </div>
@@ -2417,9 +2334,8 @@ export default function NegotiationRoom() {
         {/* -------------------------------------------------------------------
             COLUMN 1: Left Contextual Panel (~25%)
             - Candidates appropriate to active phase (Farmer vs Transporter)
-            - Relevant Market Context, APMC Benchmarks & Price Trend
         ------------------------------------------------------------------- */}
-        <div className="w-full xl:w-1/4 flex flex-col gap-4 overflow-y-auto">
+        <div className="w-full xl:w-[24%] flex flex-col gap-4 overflow-y-auto">
           <Link 
             to={isBuyer ? "/dashboard/buyer" : "/dashboard/farmer"} 
             className="inline-flex items-center text-sm font-semibold text-slate-500 hover:text-emerald-700 transition"
@@ -2469,7 +2385,15 @@ export default function NegotiationRoom() {
                 {/* Active Carrier Specifications */}
                 <div className="p-3 bg-blue-50/60 rounded-xl border border-blue-200/60 space-y-1.5">
                   <div className="flex items-center justify-between">
-                    <span className="text-[10px] text-blue-900 font-bold uppercase">Active Carrier Selected</span>
+                    <span className={`text-[10px] font-bold uppercase ${
+                      winnerVehicle && activeVehicle.vehicle_id === winnerVehicle.vehicle_id
+                        ? 'text-emerald-800'
+                        : 'text-blue-900'
+                    }`}>
+                      {winnerVehicle && activeVehicle.vehicle_id === winnerVehicle.vehicle_id
+                        ? 'Confirmed Carrier'
+                        : 'Viewing Carrier'}
+                    </span>
                     <span className="text-[10px] font-black text-amber-700 flex items-center gap-0.5">
                       <Star size={10} className="fill-amber-400" /> {activeVehicle.rating || 4.8}
                     </span>
@@ -2669,40 +2593,6 @@ export default function NegotiationRoom() {
               </div>
             </div>
           )}
-          {/* Market Context Card */}
-          <div className="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="font-bold text-slate-800 text-sm flex items-center gap-2">
-                <Briefcase size={17} className="text-blue-600" /> Market Context
-              </h2>
-              <span className="text-[11px] font-bold px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded-full">
-                {cropName}
-              </span>
-            </div>
-            <div className="space-y-2.5 pt-1">
-              <div className="flex justify-between items-center text-xs">
-                <span className="text-slate-500">Procurement Lot</span>
-                <span className="font-black text-slate-800">{cropQty.toLocaleString()} kg</span>
-              </div>
-              <div className="flex justify-between items-center text-xs">
-                <span className="text-slate-500">Live Modal Price</span>
-                <span className="font-black text-slate-800">Rs.{marketPrice}/kg</span>
-              </div>
-              <div className="flex justify-between items-center text-xs">
-                <span className="text-slate-500">Target Ceiling</span>
-                <span className="font-black text-emerald-600">Rs.{targetPrice}/kg</span>
-              </div>
-              <div className="flex justify-between items-center text-xs">
-                <span className="text-slate-500">Statutory Benchmark (MSP)</span>
-                <span className="font-black text-purple-700">Rs.{statutoryBench}/kg</span>
-              </div>
-            </div>
-            {/* Dynamic 30-Day Trend Chart */}
-            <div className="pt-2 border-t border-slate-100">
-              <p className="text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-1">Price Trend (30 Days)</p>
-              <PriceChart data={chartData} />
-            </div>
-          </div>
           {/* Live Variables & Statutory Guardrails */}
           <div className="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-5 space-y-3">
             <h2 className="font-bold text-slate-800 text-sm flex items-center gap-2">
@@ -2731,7 +2621,7 @@ export default function NegotiationRoom() {
             - Final Summary & Multi-Party Landed Cost Sheet
             - Live Activity Terminal Logs at bottom
         ------------------------------------------------------------------- */}
-        <div className="w-full xl:w-2/4 flex flex-col gap-4">
+        <div className="w-full xl:w-[50%] flex flex-col gap-4">
           {/* VIEW: SUMMARY PHASE */}
           {viewingPhase === 'SUMMARY' ? (
             <div className="bg-white rounded-2xl border border-slate-200/90 shadow-sm p-6 space-y-6">
@@ -3001,11 +2891,22 @@ export default function NegotiationRoom() {
               {/* Transport Phase Header with Carrier Tabs */}
               <div className="p-3.5 border-b border-slate-100 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="font-bold text-slate-800 text-sm flex items-center gap-2">
+                  <h3 className="font-bold text-slate-800 text-sm flex items-center gap-2 flex-wrap">
                     <Truck size={17} className="text-blue-600" /> Carrier Negotiation Chat
                     <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-blue-100 text-blue-800">
-                      Vehicle #{activeVehicle.index + 1} &bull; {activeVehicle.match}% Match
+                      Viewing #{activeVehicle.index + 1} &bull; {activeVehicle.match}% Match
                     </span>
+                    {winnerVehicle && (
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                        activeVehicle.vehicle_id === winnerVehicle.vehicle_id
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-amber-50 text-amber-800 border border-amber-200'
+                      }`}>
+                        {activeVehicle.vehicle_id === winnerVehicle.vehicle_id
+                          ? `Confirmed Winner (${winnerVehicle.selection_label || 'Best Overall Match'})`
+                          : `Winner stays #${winnerVehicle.index + 1}: ${winnerVehicle.vehicle_name}`}
+                      </span>
+                    )}
                   </h3>
                   <p className="text-[11px] text-slate-500">
                     Route: <strong className="text-slate-700">{transitRoute.origin}</strong> to <strong className="text-slate-700">{transitRoute.destination}</strong> (~{transitRoute.distanceKm} km)
@@ -3022,9 +2923,44 @@ export default function NegotiationRoom() {
                   </button>
                 </div>
               </div>
+              {/* Backend Decision Summary for the Currently Viewed Carrier */}
+              {activeVehicle?.decision_summary && (
+                <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200/80 text-[11px] space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-slate-800">
+                      {activeVehicle.decision_summary.outcome_category?.replace(/_/g, ' ')}
+                    </span>
+                    <span className="text-slate-500">
+                      Initial: <strong className="text-slate-700">Rs.{Number(activeVehicle.decision_summary.initial_quote || 0).toLocaleString()}</strong>
+                      {activeVehicle.decision_summary.final_offer != null && (
+                        <> &rarr; Final: <strong className="text-blue-700">Rs.{Number(activeVehicle.decision_summary.final_offer).toLocaleString()}</strong></>
+                      )}
+                      {' '}&bull; {activeVehicle.decision_summary.rounds_count} round{activeVehicle.decision_summary.rounds_count === 1 ? '' : 's'}
+                    </span>
+                  </div>
+                  <p className="text-slate-600">{activeVehicle.decision_summary.why_text}</p>
+                  <p className="text-[10px] text-slate-500">{activeVehicle.decision_summary.comparison_vs_winner}</p>
+                  {transportEvalData?.llm_meta?.notice && (
+                    <p className="text-[10px] text-slate-500 pt-1 border-t border-slate-200/70">
+                      <span className={`font-bold ${transportEvalData.llm_meta.llm_driven ? 'text-emerald-700' : 'text-amber-700'}`}>
+                        {transportEvalData.llm_meta.llm_driven ? 'LLM-Driven' : 'Deterministic Fallback'}:
+                      </span>{' '}
+                      {transportEvalData.llm_meta.notice}
+                    </p>
+                  )}
+                </div>
+              )}
               {/* Transport Messages Stream */}
               <div className="flex-1 p-4 overflow-y-auto space-y-3 bg-[#fafbfc]">
-                {activeTransportMessages.map((msg, idx) => (
+                {activeTransportMessages.length === 0 ? (
+                  <div className="h-full flex items-center justify-center text-center p-6">
+                    <div className="max-w-xs space-y-2">
+                      <Truck size={28} className="mx-auto text-slate-300" />
+                      <p className="text-xs font-bold text-slate-600">No negotiation messages recorded for this carrier yet.</p>
+                      <p className="text-[11px] text-slate-400">Run Autonomous Carrier Bidding to evaluate real database vehicles and generate candidate-specific offers.</p>
+                    </div>
+                  </div>
+                ) : activeTransportMessages.map((msg: any, idx: number) => (
                   <div
                     key={msg.id || idx}
                     className={`flex flex-col ${msg.sender === 'Buyer Agent' ? 'items-end' : 'items-start'} animate-in fade-in duration-200`}
@@ -3033,6 +2969,13 @@ export default function NegotiationRoom() {
                       <span>{msg.sender}</span>
                       <span>&bull;</span>
                       <span>{msg.time}</span>
+                      {msg.source && (
+                        <span className={`px-1.5 py-0.2 rounded text-[9px] font-bold ${
+                          msg.source === 'llm' ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-600'
+                        }`}>
+                          {msg.source === 'llm' ? `LLM${msg.provider ? ` (${msg.provider})` : ''}` : 'Deterministic'}
+                        </span>
+                      )}
                       {msg.price && (
                         <span className="font-mono font-bold text-slate-500">
                           (Rs.{Number(msg.price).toLocaleString()})
@@ -3323,11 +3266,20 @@ export default function NegotiationRoom() {
                       {activeCandidate.name.charAt(0)}
                     </div>
                     <div>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="text-xs font-black text-slate-900">{activeCandidate.name}</span>
-                        {activeCandidate.is_best && (
-                          <span className="px-1.5 py-0.2 bg-amber-100 text-amber-800 font-extrabold text-[9px] rounded-full">Top Deal</span>
-                        )}
+                        <span className="px-1.5 py-0.5 bg-slate-200/80 text-slate-700 font-bold text-[9px] rounded-full">
+                          Viewing #{selectedCandidateIndex + 1}
+                        </span>
+                        {activeCandidate.is_winner || activeCandidate.is_best ? (
+                          <span className="px-1.5 py-0.5 bg-emerald-100 text-emerald-800 font-extrabold text-[9px] rounded-full">
+                            {activeCandidate.selection_label || 'Confirmed Winner'}
+                          </span>
+                        ) : winnerCandidate ? (
+                          <span className="px-1.5 py-0.5 bg-amber-50 text-amber-800 border border-amber-200 font-semibold text-[9px] rounded-full">
+                            Winner stays: {winnerCandidate.name}
+                          </span>
+                        ) : null}
                       </div>
                       <span className="text-[10px] text-slate-500">{activeCandidate.location} &bull; {activeCandidate.distance_km} km &bull; {activeCandidate.match}% Match</span>
                     </div>
@@ -3337,9 +3289,36 @@ export default function NegotiationRoom() {
                     <div className="text-xs font-black text-emerald-700">Rs.{activeCandidate.offer}/kg (Landed: Rs.{Number(activeCandidate.landed_cost_per_kg).toFixed(2)}/kg)</div>
                   </div>
                 </div>
+                {/* Backend Decision Summary for Viewed Farmer Candidate */}
+                {activeCandidate?.decision_summary && (
+                  <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200/80 text-[11px] space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-slate-800">
+                        {activeCandidate.decision_summary.outcome_category?.replace(/_/g, ' ')}
+                      </span>
+                      <span className="text-slate-500">
+                        Initial: <strong className="text-slate-700">Rs.{Number(activeCandidate.decision_summary.initial_quote || 0).toFixed(2)}/kg</strong>
+                        {activeCandidate.decision_summary.final_offer != null && (
+                          <> &rarr; Final: <strong className="text-emerald-700">Rs.{Number(activeCandidate.decision_summary.final_offer).toFixed(2)}/kg</strong></>
+                        )}
+                        {' '}&bull; {activeCandidate.decision_summary.rounds_count} round{activeCandidate.decision_summary.rounds_count === 1 ? '' : 's'}
+                      </span>
+                    </div>
+                    <p className="text-slate-600">{activeCandidate.decision_summary.why_text}</p>
+                    <p className="text-[10px] text-slate-500">{activeCandidate.decision_summary.comparison_vs_winner}</p>
+                  </div>
+                )}
                 {/* Messages Stream */}
                 <div className="flex-1 p-4 overflow-y-auto space-y-3 bg-[#fafbfc]">
-                  {activeCandidateMessages.map((msg: any, idx: number) => (
+                  {activeCandidateMessages.length === 0 ? (
+                    <div className="h-full flex items-center justify-center text-center p-6">
+                      <div className="max-w-xs space-y-2">
+                        <Bot size={28} className="mx-auto text-slate-300" />
+                        <p className="text-xs font-bold text-slate-600">No persisted negotiation messages recorded yet for this candidate.</p>
+                        <p className="text-[11px] text-slate-400">Click Auto-Negotiate to run autonomous multi-round procurement and populate real candidate transcripts.</p>
+                      </div>
+                    </div>
+                  ) : activeCandidateMessages.map((msg: any, idx: number) => (
                     <div
                       key={idx}
                       className={`flex flex-col ${
@@ -3440,273 +3419,7 @@ export default function NegotiationRoom() {
             - Self-Reflective Agent Post-Mortem Card
             - Buyer Procurement Copilot
         ------------------------------------------------------------------- */}
-        <div className="w-full xl:w-1/4 flex flex-col gap-4">
-          {/* Active Offer vs Buyer Target & Price Difference Delta Card */}
-          <div className="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h4 className="font-bold text-slate-800 text-sm flex items-center gap-2">
-                <DollarSign size={16} className="text-emerald-600" /> Active Price Difference
-              </h4>
-              <span className="text-[10px] font-bold px-2 py-0.5 bg-slate-100 text-slate-700 rounded-full">
-                {viewingPhase === 'FARMER' ? (isBuyer ? 'FARMER' : 'BUYER') : viewingPhase} Phase
-              </span>
-            </div>
-            {viewingPhase === 'TRANSPORT' ? (
-              /* Transport Freight Delta */
-              <div className="space-y-3">
-                <div className="grid grid-cols-2 gap-3 p-3 bg-slate-50 rounded-xl text-xs">
-                  <div>
-                    <span className="text-slate-500 block text-[11px]">Carrier Ask</span>
-                    <span className="font-black text-slate-900 text-base font-mono">
-                      Rs.{standardFreight.toLocaleString()}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 block text-[11px]">{isBuyer ? 'Buyer Target' : 'Shipper Target'}</span>
-                    <span className="font-black text-blue-700 text-base font-mono">
-                      Rs.{Math.round(standardFreight * 0.90).toLocaleString()}
-                    </span>
-                  </div>
-                </div>
-                <div className="flex items-center justify-between text-xs px-1">
-                  <span className="text-slate-500">Freight Variance:</span>
-                  <span className="font-bold text-amber-700 font-mono">
-                    +Rs.{Math.round(standardFreight * 0.10).toLocaleString()} (+10%)
-                  </span>
-                </div>
-                <div className="flex gap-2 pt-1">
-                  <button
-                    onClick={() => handleAcceptTransportDeal()}
-                    className="flex-1 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl text-xs transition shadow-sm cursor-pointer"
-                  >
-                    Accept Freight
-                  </button>
-                  <button
-                    onClick={() => handleTransportCounter()}
-                    className="flex-1 py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-xs transition shadow-sm cursor-pointer"
-                  >
-                    Counter Freight
-                  </button>
-                </div>
-              </div>
-            ) : viewingPhase === 'WAREHOUSE' ? (
-              /* Warehouse Storage Buffer Cost Card */
-              (() => {
-                const warehouses = (warehouseCatalogData && warehouseCatalogData.length > 0) ? warehouseCatalogData : [
-                  { id: "wh_pune_hub", name: "Pune Agro Hub", location: "Pune", base_cost_per_kg_per_day: 1.6 },
-                  { id: "wh_nashik_onion", name: "Nashik Onion Buffer", location: "Nashik", base_cost_per_kg_per_day: 1.1 },
-                  { id: "wh_mumbai_port", name: "Mumbai Port Warehouse", location: "Mumbai", base_cost_per_kg_per_day: 2.2 }
-                ];
-                const curWh = warehouses.find((w: any) => w.id === selectedWarehouseId) || warehouses[0];
-                const dailyCost = Math.round(Number(curWh.base_cost_per_kg_per_day || 1.6) * cropQty);
-                const totalCost = dailyCost * 3;
-                const isReserved = Boolean(completedPhases['WAREHOUSE'] && completedPhases['WAREHOUSE'].status === 'DEAL');
-                return (
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-2 gap-3 p-3 bg-purple-50/70 rounded-xl text-xs">
-                      <div>
-                        <span className="text-purple-600 block text-[11px]">Daily Rate</span>
-                        <span className="font-black text-slate-900 text-base font-mono">
-                          Rs.{curWh.base_cost_per_kg_per_day}/kg/d
-                        </span>
-                      </div>
-                      <div>
-                        <span className="text-purple-600 block text-[11px]">Buffer Duration</span>
-                        <span className="font-black text-purple-800 text-base font-mono">
-                          3 Days
-                        </span>
-                      </div>
-                    </div>
-                    <div className="flex items-center justify-between text-xs px-1">
-                      <span className="text-slate-500">Total Buffer Cost:</span>
-                      <span className="font-bold text-purple-900 font-mono">
-                        Rs.{totalCost.toLocaleString()}
-                      </span>
-                    </div>
-                    <div className="pt-1">
-                      {isReserved ? (
-                        <div className="w-full py-2 bg-emerald-100 text-emerald-800 font-bold text-xs rounded-xl text-center flex items-center justify-center gap-1">
-                          <CheckCircle2 size={14} /> Buffer Slot Reserved
-                        </div>
-                      ) : (
-                        <button
-                          onClick={() => handleReserveWarehouse(curWh)}
-                          disabled={isWarehouseLoading}
-                          className="w-full py-2 bg-purple-700 hover:bg-purple-600 text-white font-bold rounded-xl text-xs transition shadow-sm cursor-pointer disabled:opacity-50"
-                        >
-                          {isWarehouseLoading ? 'Reserving...' : 'Reserve Storage Slot'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })()
-            ) : viewingPhase === 'PROCESSOR' ? (
-              /* Processor Agro-Processing Cost Card */
-              (() => {
-                const procCatalog = (processorCatalogData && processorCatalogData.length > 0) ? processorCatalogData : [
-                  { processor_id: "proc_soy_latur", name: "Marathwada Solvent Extractions", location: "Latur", price_per_kg: 68.0, output_product: "Refined Soya Oil & DOC" },
-                  { processor_id: "proc_cotton_amravati", name: "Vidarbha Ginning & Spinning Textiles", location: "Amravati", price_per_kg: 64.5, output_product: "Baled Lint & Cotton Yarn" },
-                  { processor_id: "proc_onion_dehydration_nashik", name: "Nashik Agro Dehydration Plant", location: "Nashik", price_per_kg: 19.5, output_product: "Dehydrated Onion Flakes" }
-                ];
-                const curProc = procCatalog.find((p: any) => p.processor_id === selectedProcessorId) || procCatalog[0];
-                const totalCost = Math.round(Number(curProc.price_per_kg || 45) * cropQty);
-                const isConfirmed = Boolean(completedPhases['PROCESSOR'] && completedPhases['PROCESSOR'].status === 'DEAL');
-                return (
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-2 gap-3 p-3 bg-indigo-50/70 rounded-xl text-xs">
-                      <div>
-                        <span className="text-indigo-600 block text-[11px]">Processing Fee</span>
-                        <span className="font-black text-slate-900 text-base font-mono">
-                          Rs.{curProc.price_per_kg}/kg
-                        </span>
-                      </div>
-                      <div>
-                        <span className="text-indigo-600 block text-[11px]">Target Intake</span>
-                        <span className="font-black text-indigo-800 text-base font-mono">
-                          {cropQty.toLocaleString()} kg
-                        </span>
-                      </div>
-                    </div>
-                    <div className="flex items-center justify-between text-xs px-1">
-                      <span className="text-slate-500">Total Milling Cost:</span>
-                      <span className="font-bold text-indigo-900 font-mono">
-                        Rs.{totalCost.toLocaleString()}
-                      </span>
-                    </div>
-                    <div className="pt-1">
-                      {isConfirmed ? (
-                        <div className="w-full py-2 bg-emerald-100 text-emerald-800 font-bold text-xs rounded-xl text-center flex items-center justify-center gap-1">
-                          <CheckCircle2 size={14} /> Intake Agreement Confirmed
-                        </div>
-                      ) : (
-                        <button
-                          onClick={() => handleConfirmProcessor(curProc)}
-                          disabled={isProcessorLoading}
-                          className="w-full py-2 bg-indigo-700 hover:bg-indigo-600 text-white font-bold rounded-xl text-xs transition shadow-sm cursor-pointer disabled:opacity-50"
-                        >
-                          {isProcessorLoading ? 'Confirming...' : 'Confirm Milling Agreement'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })()
-            ) : viewingPhase === 'SUMMARY' ? (
-              /* Summary Cost Sheet */
-              <div className="space-y-3">
-                <div className="space-y-1.5 p-3 bg-slate-50 rounded-xl text-xs">
-                  {requestedServices.hasFarmer && (
-                    <div className="flex justify-between">
-                      <span className="text-slate-500">Produce:</span>
-                      <span className="font-bold text-slate-800">Rs.{completedPhases['FARMER']?.agreedPrice ? (completedPhases['FARMER'].agreedPrice * cropQty).toLocaleString() : 'N/A'}</span>
-                    </div>
-                  )}
-                  {requestedServices.hasTransport && (
-                    <div className="flex justify-between">
-                      <span className="text-slate-500">Freight:</span>
-                      <span className="font-bold text-blue-700">Rs.{completedPhases['TRANSPORT']?.agreedPrice?.toLocaleString() || standardFreight.toLocaleString()}</span>
-                    </div>
-                  )}
-                  {requestedServices.hasWarehouse && (
-                    <div className="flex justify-between">
-                      <span className="text-slate-500">Storage Buffer:</span>
-                      <span className="font-bold text-purple-700">Rs.{completedPhases['WAREHOUSE']?.agreedPrice?.toLocaleString() || '4,500'}</span>
-                    </div>
-                  )}
-                  {requestedServices.hasProcessor && (
-                    <div className="flex justify-between">
-                      <span className="text-slate-500">Processing:</span>
-                      <span className="font-bold text-indigo-700">Rs.{completedPhases['PROCESSOR']?.agreedPrice?.toLocaleString() || 'N/A'}</span>
-                    </div>
-                  )}
-                </div>
-                <div className="p-2.5 bg-emerald-50 rounded-xl border border-emerald-200 text-xs">
-                  <div className="flex justify-between items-center">
-                    <span className="font-bold text-emerald-900">Total Settlement:</span>
-                    <span className="font-black text-emerald-700 text-sm">Rs.{totalLandedCost.toLocaleString()}</span>
-                  </div>
-                </div>
-              </div>
-            ) : viewingPhase === 'FARMER' && requestedServices.hasFarmer ? (
-              /* Farmer / Buyer Produce Delta */
-              <div className="space-y-3">
-                <div className="grid grid-cols-2 gap-3 p-3 bg-slate-50 rounded-xl text-xs">
-                  <div>
-                    <span className="text-slate-500 block text-[11px]">
-                      {isBuyer ? 'Farmer Ask' : 'Buyer Bid'}
-                    </span>
-                    <span className="font-black text-slate-900 text-base font-mono">
-                      Rs.{activeCandidate?.offer || bestOfferPrice}/kg
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 block text-[11px]">
-                      {isBuyer ? 'Buyer Target' : 'Farmer Floor'}
-                    </span>
-                    <span className="font-black text-emerald-700 text-base font-mono">
-                      Rs.{targetPrice}/kg
-                    </span>
-                  </div>
-                </div>
-                <div className="flex items-center justify-between text-xs px-1">
-                  <span className="text-slate-500">
-                    {isBuyer ? 'Price Difference:' : 'Bid vs Floor Delta:'}
-                  </span>
-                  {(() => {
-                    const candidatePrice = activeCandidate?.offer || bestOfferPrice;
-                    if (!isBuyer) {
-                      // For farmer: buyer offer >= targetPrice is favorable profit above floor
-                      const diff = candidatePrice - targetPrice;
-                      const pct = targetPrice > 0 ? Math.round((Math.abs(diff) / targetPrice) * 100) : 0;
-                      if (diff >= 0) {
-                        return (
-                          <span className="font-bold text-emerald-700 font-mono">
-                            +Rs.{diff.toFixed(1)}/kg (+{pct}% above floor)
-                          </span>
-                        );
-                      }
-                      return (
-                        <span className="font-bold text-rose-700 font-mono">
-                          -Rs.{Math.abs(diff).toFixed(1)}/kg (-{pct}% below floor)
-                        </span>
-                      );
-                    }
-                    // For buyer: lower than targetPrice is favorable discount below target
-                    const diff = candidatePrice - targetPrice;
-                    const pct = targetPrice > 0 ? Math.round((Math.abs(diff) / targetPrice) * 100) : 0;
-                    if (diff <= 0) {
-                      return (
-                        <span className="font-bold text-emerald-700 font-mono">
-                          -Rs.{Math.abs(diff).toFixed(1)}/kg ({Math.abs(pct)}% below target)
-                        </span>
-                      );
-                    }
-                    return (
-                      <span className="font-bold text-amber-700 font-mono">
-                        +Rs.{diff.toFixed(1)}/kg (+{pct}% above target)
-                      </span>
-                    );
-                  })()}
-                </div>
-                <div className="flex gap-2 pt-1">
-                  <button
-                    onClick={() => handleAcceptDeal()}
-                    className="flex-1 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl text-xs transition shadow-sm cursor-pointer"
-                  >
-                    Accept Deal
-                  </button>
-                  <button
-                    onClick={runParallelAutonomousNegotiation}
-                    disabled={isParallelRunning}
-                    className="flex-1 py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-xs transition shadow-sm cursor-pointer disabled:opacity-50"
-                  >
-                    Counter-Offer
-                  </button>
-                </div>
-              </div>
-            ) : null}
-          </div>
+        <div className="w-full xl:w-[26%] flex flex-col gap-4">
           {/* LangGraph 6-Stage Stepper & RAG Trigger */}
           <div className="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-5 space-y-4">
             <div className="flex justify-between items-center">

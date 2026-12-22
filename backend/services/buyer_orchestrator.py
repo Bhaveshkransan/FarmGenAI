@@ -45,6 +45,11 @@ from backend.agents.transport_agent.graph import run_transport_workflow
 from backend.services.storage_service import assign_storage
 from backend.services.supply_chain_intelligence_service import supply_chain_intelligence_service
 from backend.services.negotiation_memory_service import NegotiationMemoryService
+from backend.services.negotiation_dialogue_service import (
+    build_buyer_turn_message,
+    build_farmer_decision_summary,
+    build_farmer_turn_message,
+)
 
 try:
     from backend.websocket.agent_updates import agent_update_hub
@@ -590,11 +595,42 @@ class BuyerOrchestrationService:
             safe_print(f"⚡ [ROUND {r}] Branch #{branch_idx + 1} | {seller['name']} ({seller['location']}): Seller Ask ₹{seller_ask:.2f} | Buyer Bid ₹{buyer_bid_val:.2f} -> {decision_type}", flush=True)
 
             # Record structured WhatsApp-style chat bubbles for this candidate branch
+            import os as _os
+            use_llm_text = bool(requirement.get("use_llm_dialogue", False) or _os.getenv("GROQ_API_KEY") or _os.getenv("GEMINI_API_KEY"))
+            seller_msg_text = build_farmer_turn_message(
+                seller_name=seller["name"],
+                location=seller["location"],
+                crop=crop,
+                quantity=executable_qty,
+                price=seller_ask,
+                round_num=r,
+                max_rounds=rounds_limit,
+                distance_km=dist_km,
+                previous_buyer_bid=buyer_agent.current_bid if r > 1 else None,
+                grade=seller.get("grade"),
+                moisture=seller.get("moisture"),
+                shelf_life_days=seller.get("shelf_life") or seller.get("shelf_life_days"),
+                harvest_date=seller.get("harvest_date"),
+                is_final_hold=(r > 1 and seller_ask <= seller_floor + 0.05),
+                use_llm=use_llm_text,
+            )
+            buyer_msg_text = build_buyer_turn_message(
+                crop=crop,
+                quantity=resp_qty,
+                seller_ask=seller_ask,
+                buyer_bid=buyer_bid_val,
+                decision=decision_type,
+                round_num=r,
+                max_rounds=rounds_limit,
+                distance_km=dist_km,
+                freight_per_kg=float(freight_per_kg if "freight_per_kg" in locals() else 0.0),
+                use_llm=use_llm_text,
+            )
             chat_messages.append({
                 "id": f"msg_{session_id}_{r}_seller",
                 "sender": seller["name"],
                 "sender_role": "seller",
-                "text": f"Offering {executable_qty:,.0f}kg of {crop} at ₹{seller_ask:.2f}/kg from {seller['location']}. Transit distance: {dist_km:.0f} km.",
+                "text": seller_msg_text,
                 "price": seller_ask,
                 "quantity": executable_qty,
                 "round": r,
@@ -605,7 +641,7 @@ class BuyerOrchestrationService:
                 "id": f"msg_{session_id}_{r}_buyer",
                 "sender": requirement.get("buyer_name", "Buyer Agent"),
                 "sender_role": "buyer",
-                "text": resp_msg or (f"Accepted offer at ₹{seller_ask:.2f}/kg." if decision_type == "ACCEPT" else (f"Rejected offer of ₹{seller_ask:.2f}/kg." if decision_type == "REJECT" else f"Counter-offering ₹{buyer_bid_val:.2f}/kg.")),
+                "text": buyer_msg_text,
                 "price": buyer_bid_val if decision_type != "REJECT" else seller_ask,
                 "quantity": resp_qty,
                 "round": r,
@@ -1412,6 +1448,38 @@ class BuyerOrchestrationService:
                 logger.warning(f"Downstream processor escalation: {e}")
                 processor_assignment = {"status": "FAILED", "error": str(e)}
                 agent_statuses["PROCESSOR"] = "FAILED"
+
+        # Attach explicit selection labels & backend-grounded decision summaries to every branch
+        valid_deals_for_cost = [
+            d for d in negotiation_results
+            if d.get("is_valid_deal") and float(d.get("landed_cost_per_kg") or 999999) < 99999
+        ]
+        lowest_landed_branch = (
+            min(valid_deals_for_cost, key=lambda d: float(d.get("landed_cost_per_kg") or 999999))
+            if valid_deals_for_cost else None
+        )
+        winner_session_id = winner.get("session_id") if winner else None
+        lowest_session_id = lowest_landed_branch.get("session_id") if lowest_landed_branch else None
+        for br in negotiation_results:
+            br_is_winner = bool(winner_session_id and br.get("session_id") == winner_session_id)
+            br_is_lowest = bool(lowest_session_id and br.get("session_id") == lowest_session_id)
+            br["is_winner"] = br_is_winner
+            br["is_lowest_cost"] = br_is_lowest
+            if br_is_winner and br_is_lowest:
+                br["selection_label"] = "Lowest Landed Cost & Best Match"
+            elif br_is_winner:
+                br["selection_label"] = "Best Overall Match"
+            elif br_is_lowest:
+                br["selection_label"] = "Lowest Landed Cost"
+            else:
+                br["selection_label"] = None
+            br["decision_summary"] = build_farmer_decision_summary(
+                br,
+                winner,
+                requested_qty=req_qty,
+                max_price=reservation_p,
+                target_price=target_p,
+            )
 
         # 6. Build Natural Chat Transcript & Comparison Table
         transcript_lines = [

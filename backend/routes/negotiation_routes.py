@@ -725,5 +725,52 @@ async def step_negotiation_workflow(negotiation_id: str, payload: dict = None):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+_TRANSPORT_EVAL_CACHE: dict = {}
+
+
+@router.post("/{negotiation_id}/evaluate-transport")
+async def evaluate_transport_candidates_route(negotiation_id: str, payload: dict = None):
+    """Evaluate real DB transport vehicles with adaptive conversations and explainable ranking.
+
+    Caches evaluated transcripts per (negotiation_id, route, quantity, crop) so clicking
+    shortlisted candidates or refreshing the page does not burn repeated Groq API calls.
+    """
+    from backend.services.vehicle_service import get_all_vehicles
+    from backend.services.negotiation_dialogue_service import evaluate_and_narrate_transport_candidates
+
+    body = payload or {}
+    status_data = await controller.get_negotiation_status(negotiation_id) or {}
+    origin = str(body.get("origin") or status_data.get("location") or status_data.get("origin") or "Maharashtra")
+    destination = str(body.get("destination") or status_data.get("destination") or "Pune Agro-Industrial Complex, Hadapsar")
+    distance_km = float(body.get("distance_km") or status_data.get("distance_km") or 200.0)
+    quantity_kg = float(body.get("quantity_kg") or status_data.get("quantity") or 1000.0)
+    crop = str(body.get("crop") or status_data.get("crop") or "")
+    max_freight = body.get("max_freight_budget")
+    max_freight_budget = float(max_freight) if max_freight not in (None, "", 0, "0") else None
+    force_refresh = bool(body.get("force_refresh", False))
+    use_llm = bool(body.get("use_llm_dialogue", False))
+
+    cache_key = (negotiation_id, origin.strip().lower(), destination.strip().lower(), round(distance_km, 1), round(quantity_kg, 1), crop.strip().lower())
+    if not force_refresh and cache_key in _TRANSPORT_EVAL_CACHE:
+        cached = dict(_TRANSPORT_EVAL_CACHE[cache_key])
+        cached["cached"] = True
+        return {"success": True, **cached}
+
+    vehicles = await get_all_vehicles(status_filter="AVAILABLE")
+    result = evaluate_and_narrate_transport_candidates(
+        vehicles=vehicles,
+        origin=origin,
+        destination=destination,
+        distance_km=distance_km,
+        quantity_kg=quantity_kg,
+        crop=crop,
+        max_freight_budget=max_freight_budget,
+        top_k=5,
+        use_llm=use_llm,
+    )
+    _TRANSPORT_EVAL_CACHE[cache_key] = result
+    return {"success": True, "cached": False, **result}
+
+
 
 

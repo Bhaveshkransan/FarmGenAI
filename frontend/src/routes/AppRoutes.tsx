@@ -24,6 +24,8 @@ const AboutPage = lazy(() => import('@/pages/public/AboutPage'));
 // ── Role Dashboards ───────────────────────────────────────
 const FarmerDashboard = lazy(() => import('@/pages/farmer/FarmerDashboard'));
 const BuyerDashboard = lazy(() => import('@/pages/buyer/BuyerDashboard'));
+const ActiveListingsPage = lazy(() => import('@/pages/buyer/ActiveListingsPage'));
+const ActiveNegotiationsPage = lazy(() => import('@/pages/buyer/ActiveNegotiationsPage'));
 const WarehouseDashboard = lazy(() => import('@/pages/warehouse/WarehouseDashboard'));
 const TransportDashboard = lazy(() => import('@/pages/transport/TransportDashboard'));
 const TransportNegotiationRoom = lazy(() => import('@/pages/transport/TransportNegotiationRoom'));
@@ -87,6 +89,8 @@ export default function AppRoutes() {
         <Route element={<BuyerLayout />}>
           <Route element={<ProtectedRoute allowedRoles={['buyer', 'admin']} />}>
             <Route path="/dashboard/buyer" element={<BuyerDashboard />} />
+            <Route path="/buyer/listings" element={<ActiveListingsPage />} />
+            <Route path="/buyer/negotiations" element={<ActiveNegotiationsPage />} />
             <Route path="/buyer/dashboard" element={<Navigate to="/dashboard/buyer" replace />} />
             <Route path="/buyer/agent" element={<Navigate to="/dashboard/buyer" replace />} />
             <Route path="/buyer/requirements" element={<Navigate to="/dashboard/buyer" replace />} />

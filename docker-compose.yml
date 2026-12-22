@@ -24,6 +24,7 @@ services:
       - ENABLE_LLM=${ENABLE_LLM:-true}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - GROQ_MODEL=${GROQ_MODEL:-openai/gpt-oss-20b}
       - DATA_GOV_API_KEY=${DATA_GOV_API_KEY:-}
       - DATA_GOV_IN_API_KEY=${DATA_GOV_IN_API_KEY:-}
       - JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY must be set}
@@ -86,6 +87,7 @@ services:
       - ENABLE_LLM=${ENABLE_LLM:-true}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - GROQ_MODEL=${GROQ_MODEL:-openai/gpt-oss-20b}
       - DATA_GOV_API_KEY=${DATA_GOV_API_KEY:-}
       - DATA_GOV_IN_API_KEY=${DATA_GOV_IN_API_KEY:-}
       - JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY must be set}
