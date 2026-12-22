@@ -16,6 +16,18 @@ class DBUser(Base):
     preferences: Mapped[str] = mapped_column(default="{}")
     trust_score: Mapped[float] = mapped_column(default=4.0)
 
+    @property
+    def id(self) -> str:
+        return self.user_id
+
+    @property
+    def full_name(self) -> str:
+        return self.name or ""
+
+    @property
+    def hashed_password(self) -> str:
+        return self.password or ""
+
 class DBFarmer(Base):
     __tablename__ = "farmers"
     id: Mapped[str] = mapped_column(primary_key=True)
@@ -105,6 +117,8 @@ class DBNegotiation(Base):
     summary: Mapped[str] = mapped_column(nullable=True)
     final_price: Mapped[float] = mapped_column(nullable=True)
     transport_plan: Mapped[str] = mapped_column(nullable=True)
+    warehouse_plan: Mapped[str] = mapped_column(nullable=True)
+    processor_plan: Mapped[str] = mapped_column(nullable=True)
     peer_node: Mapped[str] = mapped_column(nullable=True)
     logs: Mapped[list] = mapped_column(type_=JSON, nullable=True)
     market_offers: Mapped[list] = mapped_column(type_=JSON, nullable=True)
@@ -266,6 +280,22 @@ class DBBooking(Base):
     estimated_cost: Mapped[float] = mapped_column(nullable=True)
     created_at: Mapped[str] = mapped_column(nullable=True)
     updated_at: Mapped[str] = mapped_column(nullable=True)
+
+class DBWarehouseBooking(Base):
+    __tablename__ = "warehouse_bookings"
+    booking_id: Mapped[str] = mapped_column(primary_key=True)
+    warehouse_id: Mapped[str] = mapped_column(nullable=False, index=True)
+    warehouse_name: Mapped[str] = mapped_column(nullable=False)
+    location: Mapped[str] = mapped_column(nullable=True)
+    negotiation_id: Mapped[str] = mapped_column(nullable=True, index=True)
+    booked_by: Mapped[str] = mapped_column(nullable=True, index=True)
+    crop: Mapped[str] = mapped_column(nullable=True)
+    quantity: Mapped[float] = mapped_column(nullable=False)
+    recommended_days: Mapped[int] = mapped_column(nullable=False, default=1)
+    cost_per_kg_per_day: Mapped[float] = mapped_column(nullable=False)
+    total_daily_cost: Mapped[float] = mapped_column(nullable=False)
+    status: Mapped[str] = mapped_column(nullable=False, default="ASSIGNED")
+    created_at: Mapped[str] = mapped_column(nullable=True)
 
 class DBTrustScore(Base):
     __tablename__ = "trust_scores"

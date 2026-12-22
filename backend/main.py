@@ -57,6 +57,7 @@ from .routes.workflow_routes import router as workflow_router
 from .routes.transport_routes import router as transport_router
 from .routes.processor_routes import router as processor_router
 from .routes.dashboard_routes import router as dashboard_router
+from .routes.dataset_routes import router as dataset_router
 from .websocket.agent_updates import agent_update_hub
 from database.db import Database, init_db, engine
 from sqlalchemy import text
@@ -201,6 +202,7 @@ app.include_router(transport_router, prefix="/api/v1/transport", tags=["Transpor
 
 # Processors
 app.include_router(processor_router, prefix="/api/v1/processors", tags=["Processor"])
+app.include_router(processor_router, prefix="/api/v1/processor", tags=["Processor"])
 
 # Dashboards
 app.include_router(dashboard_router, prefix="/api/v1/dashboards", tags=["Dashboard"])
@@ -216,6 +218,7 @@ app.include_router(rag_router, prefix="/api/v1/rag", tags=["RAG"])
 
 # Agents Telemetry
 app.include_router(agents_router, prefix="/api/v1/agents", tags=["Agents"])
+app.include_router(dataset_router, prefix="/api/v1", tags=["Datasets"])
 
 # Health check
 @app.get("/health", tags=["System"])
@@ -241,6 +244,39 @@ async def health_check():
         "status": status,
         "database": "up" if db_ok else "down",
         "redis": "up" if redis_ok else "down"
+    }
+
+
+@app.get("/api/v1/system/providers", tags=["System"])
+async def system_providers_status():
+    """Secret-free runtime report of configured providers, data sources, and auth mode."""
+    from llm.llm_client import client as llm_client
+    from backend.core.security import is_demo_auth_enabled
+    from backend.db.session import db_url
+    from config.settings import settings
+
+    has_data_gov = bool(os.getenv("DATA_GOV_API_KEY") or os.getenv("DATA_GOV_IN_API_KEY"))
+    return {
+        "environment": os.getenv("ENVIRONMENT", getattr(settings, "ENVIRONMENT", "development")),
+        "demo_auth_enabled": is_demo_auth_enabled(),
+        "database": {
+            "scheme": db_url.split("://")[0] if "://" in db_url else "unknown",
+            "mode": "postgres" if "postgres" in db_url.lower() else "sqlite_fallback",
+        },
+        "redis": {
+            "configured": bool(os.getenv("REDIS_URL", getattr(settings, "REDIS_URL", ""))),
+            "connected": bool(redis_manager.client),
+        },
+        "llm": llm_client.get_runtime_status(),
+        "external_data_sources": {
+            "data_gov_in_agmarknet": {
+                "api_key_configured": has_data_gov,
+                "fallback": "local buyer_current_mandi_prices.json + XGBoost models",
+            },
+            "farmer_in": {"api_key_required": False, "url": "https://farmer.in/api/open/prices.json"},
+            "open_meteo": {"api_key_required": False, "url": getattr(settings, "OPEN_METEO_BASE_URL", "")},
+            "osrm": {"api_key_required": False, "url": getattr(settings, "OSRM_BASE_URL", ""), "fallback": "haversine"},
+        },
     }
 
 
